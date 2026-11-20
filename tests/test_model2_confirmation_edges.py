@@ -23,23 +23,27 @@ def test_runner_clock_before_poll_does_not_expire_last_eligible_cisd(direction):
     sc.expire_at(q["time_utc"])
     assert sc.engine.pending_setups == 1
     assert sc.step(confirmation(direction)) == 0
-    assert sc.feed_quote(q, now_utc=q["time_utc"]) == 1
-    assert sc.repo.recent_trades()[0].reason == "auto_trading_disabled"
+    assert sc.feed_quote(q, now_utc=q["time_utc"]) == 0
+    assert sc.engine._setups[direction].confirmation is not None
+    assert sc.repo.count_signals() == 0 and sc.repo.recent_trades() == []
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_missing_final_cisd_expires_after_poll_grace(direction):
+def test_missing_cisd_stays_unconfirmed_without_invented_timeout(direction):
     engine = ready(direction, max_cisd_candles=1)
     engine.expire_at(quote(direction, seconds=11)["time_utc"])
-    assert engine.state(direction) == EXPIRED
+    assert engine.pending_setups == 1 and engine._setups[direction].confirmation is None
     assert _feed(engine, confirmation(direction)) == []
+    assert engine._setups[direction].confirmation is not None
 
 
-def test_live_sell_invalidates_if_ask_hits_stop_even_when_bid_does_not():
+def test_live_sell_observes_ask_extension_without_inventing_an_execution_stop():
     engine = live_ready("sell")
     q = dict(quote("sell"), bid=140.5, ask=141)
     assert enter_quote(engine, q) == []
-    assert engine.state("sell") == INVALIDATED
+    assert engine._setups["sell"].entry_observation["ask"] == 141
+    assert engine._setups["sell"].observed_high == pytest.approx(140.98)
+    assert engine._setups["sell"].stop_price is None
 
 
 @pytest.mark.parametrize("model", ["MODEL_1", "MODEL_2"])
@@ -72,8 +76,8 @@ def test_explicit_backtest_model_selection_does_not_mutate_live_settings(directi
     runner = BacktestRunner(ASSET, model=MODEL_2)
     assert isinstance(runner.strategy, Model2Strategy)
     summary, trades = runner.run(history(direction) + confirmation(direction))
-    assert summary.n_signals == len(trades) == 1
-    assert trades[0].direction == direction
+    assert summary.n_signals == len(trades) == 0
+    assert runner.strategy._setups[direction].confirmation is not None
     assert cfg is get_settings() and not cfg.model_2_enabled
     assert not cfg.effective_auto_trading and cfg.auto_trading_override is None
 
@@ -84,14 +88,18 @@ def test_backtest_preserves_model2_broker_tick_spec():
     runner = BacktestRunner(asset, model=MODEL_2,
                            strategy_factory=lambda a: _strategy(asset=a))
     _, trades = runner.run(history(target=105) + confirmation())
-    assert trades[0].sl == 58.5
+    assert trades == [] and runner.strategy.asset.spec == asset.spec
+    assert runner.strategy._stop_price(history()[-15], "buy") == 58.5
+    assert runner.strategy._setups["buy"].stop_price is None
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
 def test_model2_cisd_always_m5_even_if_model1_timeframe_is_changed(direction):
     engine = ready(direction, cisd_timeframe="M15")
-    signal, = _feed(engine, confirmation(direction))
-    assert signal.cisd_tf == "M5"
+    assert _feed(engine, confirmation(direction)) == []
+    setup = engine._setups[direction]
+    assert setup.confirmation.t_ny == datetime(2026, 1, TUE, 7, 15)
+    assert setup.purge_close_utc - setup.purge_time_utc == timedelta(minutes=5)
 
 
 @pytest.mark.parametrize("hour,session", [(1, "m2_london"), (7, "m2_ny_am"),
@@ -104,6 +112,7 @@ def test_purge_and_confirmation_work_in_each_existing_session(hour, session):
                   for bar in rows[-15:]]
     engine = _strategy()
     engine.warm(rows)
-    signal, = _feed(engine, confirmation(hh=hour))
-    assert signal.session_primary == session
-    assert signal.entry_time_ny == datetime(2026, 1, TUE, hour, 20)
+    assert _feed(engine, confirmation(hh=hour)) == []
+    setup = engine._setups["buy"]
+    assert setup.session_key == session
+    assert setup.confirmation.t_ny == datetime(2026, 1, TUE, hour, 15)

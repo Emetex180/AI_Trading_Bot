@@ -1,7 +1,8 @@
-"""Model 2: synthetic closed M1 replay of M15 purge -> M5 CISD.
+"""Model 2 v0.3 regression cases, migrated from the preserved pre-change suite.
 
-No broker or network calls. The fixtures keep pool formation, purge and
-confirmation separate so a passing negative test cannot hide a broken setup.
+Old entry/RR/replay expectations are replaced only where the documented rules
+changed. Safety, coverage, decimal geometry and Model 1 identity cases remain.
+Q03/Q11 mean even a positively observed CISD must produce NO executable signal.
 """
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -18,7 +19,8 @@ from trading import model2_sessions as m2, sessions as sess, time_utils as tu
 from trading.asset_manager import Asset
 from trading.model2 import (MODEL_1, MODEL_2, Model2Strategy, ENTRY_TRIGGERED,
                             INVALIDATED, EXPIRED, WAITING_FOR_CISD, CISD_CONFIRMED,
-                            is_model_2, model_label, model_meta)
+                            ENTRY_BLOCKED, is_model_2, model_label, model_meta)
+from trading.liquidity import select_tp_target
 from trading.signal_engine import Signal, build_setup_id
 from trading.sessions import hm_to_minutes
 from conftest import c
@@ -33,6 +35,7 @@ def _settings(**kw):
                    telegram_bot_token="", telegram_chat_id="", telegram_channel_id="",
                    min_rr=1.5, risk_percent=1, model_2_enabled=True,
                    model_2_lookback_days=3, max_cisd_candles=8,
+                   model_2_entry_routes=[], model_2_rules_approved=False,
                    sl_min_offset_ticks=2, scanner_poll_interval_ms=5000,
                    trading_days=["mon", "tue", "wed", "thu", "fri"])
     return replace(base, **kw)
@@ -88,15 +91,16 @@ def mirror(bar, direction):
 
 
 def history(direction="buy", target=99):
-    # Nested completed pools; the purge spends only the Asian low (60).
+    # Prior-day destinations. Monday evening Asia belongs to TUESDAY.
     pool = (_session(MON, "01:00", "06:00", base=85, high=120, low=50)
-            + _session(MON, "20:00", "24:00", base=80, high=target, low=60))
-    purge = _bucket(TUE, 7, 0, o=65, h=80, l=59.02, cl=65, base=65)
+            + _session(MON, "13:00", "17:00", base=80, high=target, low=55)
+            + _session(MON, "20:00", "24:00", base=80, high=90, low=60))
+    purge = _bucket(TUE, 7, 0, o=65, h=80, l=59.02, cl=65, base=63)
     return [mirror(bar, direction) for bar in pool + purge]
 
 
 def confirmation(direction="buy", hh=7, mm=15, **kw):
-    # Bullish wick/reclaim of 60; entry 75 is INSIDE the M15 range 59.02..80.
+    # Original opening is 65. The last M1 closes the bullish M5 above it.
     values = dict(o=59.8, h=75, l=59.5, cl=75)
     values.update(kw)
     start = datetime(2026, 1, TUE, hh, mm)
@@ -114,37 +118,26 @@ def ready(direction="buy", target=99, **kw):
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_purge_then_closed_cisd_enters_without_opposite_break(direction):
+def test_purge_then_closed_cisd_records_observation_without_executable_entry(direction):
     engine = ready(direction)
     bars = confirmation(direction)
     assert _feed(engine, bars[:4]) == []
     setup = engine._setups[direction]
     assert setup.confirmation is None
-    signal, = _feed(engine, bars[4:])
-    assert (signal.direction, signal.entry, signal.sl, signal.tp) == (
-        direction, 75 if direction == "buy" else 125,
-        59 if direction == "buy" else 141, 99 if direction == "buy" else 101)
-    assert signal.rr == 1.5
-    assert signal.risk_points == 16 and signal.reward_points == 24
-    assert signal.structure_extreme_price == pytest.approx(59.02 if direction == "buy" else 140.98)
-    assert signal.cisd_tf == "M5" and signal.fvg_direction == ""
-    assert signal.cisd_confirm_time_ny == datetime(2026, 1, TUE, 7, 15)
-    assert signal.entry_time_ny == datetime(2026, 1, TUE, 7, 20)
-    assert signal.purge_time_ny == datetime(2026, 1, TUE, 7)
-    assert signal.model == MODEL_2 and signal.status == "APPROVED"
-    assert signal.risk_approved and signal.alert_only
-    assert engine.state(direction) == ENTRY_TRIGGERED and engine.pending_setups == 0
-    meta = model_meta(signal)
-    assert meta["entry_trigger"] == "M5_CISD"
-    assert meta["entry_basis"] == "historical_m5_close"
-    assert meta["cisd_confirmed_at_ny"] == "2026-01-06T07:20:00"
-    assert meta["timeframe"] == "M15" and meta["cisd_timeframe"] == "M5"
-    assert meta["liquidity_source_date"] == "2026-01-05"
-    assert meta["liquidity_source_session"] == "m2_asian"
-    assert meta["liquidity_side"] == ("SELLSIDE" if direction == "buy" else "BUYSIDE")
-    assert meta["purge_candle_high"] == pytest.approx(80 if direction == "buy" else 140.98)
-    assert meta["purge_candle_low"] == pytest.approx(59.02 if direction == "buy" else 120)
+    assert _feed(engine, bars[4:]) == []
+    assert setup.confirmation is not None
+    assert setup.purge_open == (65 if direction == "buy" else 135)
+    assert setup.purge_close_utc == tu.ny_to_utc(datetime(2026, 1, TUE, 7, 5))
+    assert setup.confirmation.t_ny == datetime(2026, 1, TUE, 7, 15)
+    assert setup.stop_price is None
+    assert engine.state(direction) == ENTRY_BLOCKED and engine.pending_setups == 1
+    meta = engine.observations(direction)
+    assert meta["cisd_confirmed_at_utc"] == tu.ny_to_utc(datetime(2026, 1, TUE, 7, 20)).isoformat()
+    assert meta["executable"] is False
+    assert {"unresolved_Q03", "unresolved_Q11"} <= set(meta["entry_blockers"])
+    before = engine.consumption_state()
     assert _feed(engine, bars) == []
+    assert before == engine.consumption_state()
     assert _feed(engine, confirmation(direction, mm=20)) == []
 
 
@@ -152,33 +145,32 @@ def test_purge_then_closed_cisd_enters_without_opposite_break(direction):
 @pytest.mark.parametrize("target,accepted", [(98.99, False), (99, True), (100, True)])
 def test_nearest_target_then_rr_not_farther_to_pass(direction, target, accepted):
     engine = ready(direction, target)
-    signals = _feed(engine, confirmation(direction))
-    assert bool(signals) is accepted
-    if accepted:
-        assert signals[0].tp == pytest.approx(target if direction == "buy" else 200 - target)
-    else:
-        assert engine.state(direction) == INVALIDATED  # far pool would pass
-    assert engine.pending_setups == 0
+    pool = [item.as_level() for item in engine._setups[direction].destinations]
+    entry, stop = (75, 59) if direction == "buy" else (125, 141)
+    chosen, tp = select_tp_target(entry, direction, pool)
+    assert tp == (target if direction == "buy" else 200-target)
+    assert engine.risk.approve(entry, stop, tp, direction).approved is accepted
+    assert _feed(engine, confirmation(direction)) == []  # no RR bypass of Q03/Q11
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
 def test_rr_floor_cannot_be_weakened_and_stricter_policy_applies(direction):
     weak = ready(direction, 98.99, min_rr=0.1)
     assert weak.min_rr == 1.5
-    assert _feed(weak, confirmation(direction)) == []
+    entry, sl, tp = (75, 59, 98.99) if direction == "buy" else (125, 141, 101.01)
+    assert not weak.risk.approve(entry, sl, tp, direction).approved
     strict = ready(direction, min_rr=2)
+    assert not strict.risk.approve(entry, sl, 99 if direction == "buy" else 101, direction).approved
     assert _feed(strict, confirmation(direction)) == []
-    assert strict.state(direction) == INVALIDATED
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-@pytest.mark.parametrize("prices", [dict(o=75, cl=65), dict(l=60), dict(cl=60),
-                                    dict(o=65, l=64, h=85, cl=82)])
-def test_wrong_cisd_or_opposite_break_alone_cannot_enter(direction, prices):
+@pytest.mark.parametrize("prices", [dict(o=75, cl=65), dict(o=64, cl=64), dict(cl=65), dict(cl=60)])
+def test_wrong_cisd_or_wick_break_alone_cannot_confirm(direction, prices):
     engine = ready(direction, target=105)
     assert _feed(engine, confirmation(direction, **prices)) == []
     assert engine.state(direction) == WAITING_FOR_CISD
-    assert engine.pending_setups == 1
+    assert engine._setups[direction].confirmation is None
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
@@ -186,11 +178,11 @@ def test_pre_purge_cisd_is_not_revisited(direction):
     engine = _strategy()
     rows = history(direction)
     engine.warm(rows[:-15])
-    purge = rows[-15:]
-    purge[-5:] = confirmation(direction, mm=10)
-    assert _feed(engine, purge) == []  # valid reclaim, but M15 not closed yet
-    assert engine.pending_setups == 1
-    assert _feed(engine, confirmation(direction))  # later M5 really confirms
+    _feed(engine, confirmation(direction, hh=6, mm=30, o=66, l=66, h=70, cl=69))
+    assert _feed(engine, rows[-15:]) == []
+    assert engine.pending_setups == 1 and engine._setups[direction].confirmation is None
+    assert _feed(engine, confirmation(direction)) == []
+    assert engine._setups[direction].confirmation is not None
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
@@ -199,35 +191,37 @@ def test_partial_m5_and_m15_candles_never_confirm(direction):
     bars = confirmation(direction)
     assert _feed(engine, bars[:2] + bars[3:]) == []
     assert engine._setups[direction].confirmation is None
-    assert _feed(engine, confirmation(direction, mm=20))
+    assert _feed(engine, confirmation(direction, mm=20)) == []
+    assert engine._setups[direction].confirmation is not None
     engine = _strategy()
     rows = history(direction)
     engine.warm(rows[:-15])
-    assert _feed(engine, rows[-15:-10] + rows[-9:]) == []
+    assert _feed(engine, rows[-15:-13] + rows[-12:]) == []
     assert engine.pending_setups == 0 and len(engine._consumed) == 1
+    assert "incomplete_first_purge_M5" in engine.entry_blockers()
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_stop_breach_invalidates_without_reanchoring_or_reviving(direction):
+def test_deeper_extreme_is_observed_without_reanchoring_or_invented_stop(direction):
     engine = ready(direction)
     setup = engine._setups[direction]
+    original = (setup.purge_low, setup.purge_high, setup.purge_open)
     assert _feed(engine, confirmation(direction, l=58)) == []
-    assert engine.state(direction) == INVALIDATED
-    assert setup.sl_price == (59 if direction == "buy" else 141)
-    assert _feed(engine, confirmation(direction, mm=20)) == []
-    assert len(engine._consumed) == 1
+    assert setup.stop_price is None and setup.confirmation is not None
+    assert (setup.purge_low, setup.purge_high, setup.purge_open) == original
+    assert (setup.observed_low if direction == "buy" else setup.observed_high) == (58 if direction == "buy" else 142)
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_stop_uses_tick_grid_and_existing_offset_not_cisd_extreme(direction):
+def test_stop_tick_arithmetic_retained_but_unresolved_stop_not_selected(direction):
     from trading.symbol_spec import SymbolSpec
     asset = replace(ASSET, spec=SymbolSpec("TEST", digits=2, tick_size=0.25))
     engine = _strategy(asset=asset)
-    engine.warm(history(direction, 105))
-    signal, = _feed(engine, confirmation(direction))
-    assert signal.sl == (58.5 if direction == "buy" else 141.5)
-    assert signal.sl % 0.25 == 0
-    assert signal.structure_extreme_price != signal.sl
+    rows = history(direction, 105)
+    engine.warm(rows)
+    assert engine._stop_price(rows[-15], direction) == (58.5 if direction == "buy" else 141.5)
+    assert engine._setups[direction].stop_price is None
+    assert _feed(engine, confirmation(direction)) == []
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
@@ -237,41 +231,41 @@ def test_consumed_targets_are_unavailable_and_missing_targets_reject(direction):
         rows = history(direction)
         engine.warm(rows[:-15])
         engine.feed(mirror(_q(TUE, 6, 30, 90, high, 85, 90), direction))
-        assert engine.pending_setups == 0
         _feed(engine, rows[-15:])
-        signals = _feed(engine, confirmation(direction))
+        assert _feed(engine, confirmation(direction)) == []
         if target:
-            assert signals[0].tp == (120 if direction == "buy" else 80)
+            assert [item.price for item in engine._setups[direction].destinations] == [120 if direction == "buy" else 80]
         else:
-            assert signals == [] and engine.state(direction) == INVALIDATED
+            assert engine.pending_setups == 0 and engine.state(direction) == INVALIDATED
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_target_taken_during_cisd_is_not_selected_with_future_information(direction):
+def test_target_taken_during_cisd_is_not_replaced_with_future_information(direction):
     engine = ready(direction)
-    signals = _feed(engine, confirmation(direction, h=100))
-    assert signals[0].tp == (120 if direction == "buy" else 80)
-    # At confirmation close, 99 has been spent; before that close no signal exists.
+    originals = list(engine._setups[direction].destinations)
+    assert _feed(engine, confirmation(direction, h=100)) == []
+    assert engine._setups[direction].destinations == originals
+    nearest = 99 if direction == "buy" else 101
+    assert next(item for item in originals if item.price == nearest).identity in engine._consumed
+    assert engine.entry_blockers(direction)
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_cisd_close_at_session_end_expires(direction):
+def test_cisd_close_at_session_end_does_not_expire_narrative(direction):
     engine = ready(direction, max_cisd_candles=100)
     assert _feed(engine, confirmation(direction, hh=10, mm=55)) == []
-    assert engine.state(direction) == EXPIRED
+    assert engine._setups[direction].confirmation is not None
+    assert engine.state(direction) == ENTRY_BLOCKED
     assert _feed(engine, confirmation(direction, hh=11, mm=0)) == []
 
 
 @pytest.mark.parametrize("direction", ["buy", "sell"])
-def test_cisd_deadline_and_clock_driven_expiry(direction):
+def test_no_invented_cisd_deadline_or_clock_driven_narrative_expiry(direction):
     engine = ready(direction, max_cisd_candles=1)
-    assert _feed(engine, confirmation(direction))  # last permitted close is valid
-    engine = ready(direction, max_cisd_candles=1)
-    assert _feed(engine, confirmation(direction, mm=20)) == []
-    assert engine.state(direction) == EXPIRED
-    engine = ready(direction)
     engine.expire_at(tu.ny_to_utc(datetime(2026, 1, TUE, 11)))
-    assert engine.state(direction) == EXPIRED
+    assert engine.pending_setups == 1
+    assert _feed(engine, confirmation(direction, mm=20)) == []
+    assert engine._setups[direction].confirmation is not None
 
 
 def test_the_five_windows_are_shared_and_obey_all_boundaries():
@@ -295,14 +289,14 @@ def test_timezone_uses_dst_and_next_open_is_valid():
     assert tu.utc_to_ny(nxt) == datetime(2026, 3, 9, 1)
 
 
-def test_pool_only_includes_completed_sessions_and_rolls_by_calendar_day():
+def test_pool_only_includes_completed_sessions_and_rolls_by_trading_day():
     engine = _strategy(model_2_lookback_days=10)
     engine.warm(_monday_london())
     assert engine.session_levels(datetime(2026, 1, MON, 5, 59)) == []
     assert _prices(engine.session_levels(datetime(2026, 1, MON, 6))) == {2400, 2500}
-    assert _prices(engine.session_levels(datetime(2026, 1, 7, 23, 59))) == {2400, 2500}
-    assert engine.session_levels(datetime(2026, 1, 8)) == []
-    assert engine._pool_days(date(2026, 1, 5)) == [date(2026, 1, 5), date(2026, 1, 4), date(2026, 1, 3)]
+    assert _prices(engine.session_levels(datetime(2026, 1, 8, 7))) == {2400, 2500}
+    assert engine.session_levels(datetime(2026, 1, 9, 7)) == []
+    assert engine._pool_days(date(2026, 1, 5)) == [date(2026, 1, 5), date(2026, 1, 2), date(2026, 1, 1), date(2025, 12, 31)]
     engine.warm(_session(TUE, "01:00", "06:00", base=2450, high=2490, low=2410))
     assert _prices(engine.session_levels(datetime(2026, 1, TUE, 6))) == {2400, 2410, 2490, 2500}
 
@@ -336,23 +330,20 @@ def test_outside_purge_is_spent_and_not_reused(direction):
     engine.warm(rows[:-15])
     engine.feed(mirror(_q(TUE, 6, 30, 65, 75, 59, 65), direction))
     assert engine.pending_setups == 0 and len(engine._consumed) == 1
-    assert len(engine.session_levels()) == 3
     assert _feed(engine, rows[-15:] + confirmation(direction)) == []
     assert engine.pending_setups == 0
 
 
-def test_touch_does_not_purge_and_cascade_creates_one_setup():
+def test_touch_does_not_purge_and_cascade_does_not_choose_unresolved_precedence():
     engine = _strategy()
     engine.warm(history()[:-15])
-    _feed(engine, _bucket(TUE, 7, 0, o=65, h=75, l=60, cl=65, base=65))
+    _feed(engine, _bucket(TUE, 7, 0, o=65, h=75, l=60, cl=65, base=63))
     assert engine.pending_setups == 0
-    # Two available lows (60 and 50) purged; one direction / one setup.
-    _feed(engine, _bucket(TUE, 7, 15, o=65, h=75, l=49, cl=65, base=65))
-    assert engine.pending_setups == 1
-    assert engine._setups["buy"].level.price == 50
-    assert len(engine._consumed) == 2
-    signals = _feed(engine, confirmation(mm=30, o=49.8, l=49.5, h=60, cl=60))
-    assert len(signals) == 1
+    _feed(engine, _bucket(TUE, 7, 15, o=65, h=75, l=49, cl=65, base=63))
+    assert engine.pending_setups == 0
+    assert len(engine._consumed) == 3
+    assert "competing_purge_levels_Q20" in engine.entry_blockers()
+    assert _feed(engine, confirmation(mm=30, o=49.8, l=49.5, h=60, cl=60)) == []
 
 
 @pytest.mark.parametrize("asset_disabled", [False, True])

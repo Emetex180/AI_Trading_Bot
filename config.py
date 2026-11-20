@@ -297,18 +297,12 @@ class Settings:
     # Model 1 stays enabled by default; disabling it does not change its rules.
     model_1_enabled: bool = True
 
-    # --- Model 2: session-liquidity purge (15M) + CISD (5M) -------------------
-    # A second, independent model that runs alongside the ICT sequence above
-    # rather than replacing it (see ``trading.model2``). Off by default: enabling
-    # it adds signals, so it is an operator's deliberate choice, not something a
-    # deploy switches on.
-    #
-    # Model 2 shares RISK_PERCENT / TRADING_DAYS and honors stricter MIN_RR,
-    # with a hard 1.50 floor. The global enable switch must be on; a per-asset
-    # MODEL_2_ENABLED override can then opt an asset out.
+    # --- Model 2: provisional five-minute reconstruction --------------------
+    # Independent observation engine. Enabling it does NOT approve an entry:
+    # Q03/Q11 remain unresolved and every executable route is hard-blocked.
     model_2_enabled: bool = False
-    # Legacy configuration field retained for compatibility. Model 2 enforces
-    # exactly three NY calendar days INCLUDING today, regardless of this value.
+    # Legacy field retained for compatibility; R02 uses THREE prior trading
+    # days plus current-day initiation levels, not a configurable calendar span.
     model_2_lookback_days: int = 3
 
     extra: dict[str, Any] = field(default_factory=dict)
@@ -420,6 +414,11 @@ class Settings:
     #: Set false for a dashboard that owns no engine — watching a scanner started
     #: elsewhere, or any process that must not touch MT5.
     engine_autostart: bool = True
+
+    # Appended so every pre-existing positional field retains its meaning.
+    # Requested Model 2 policy is never a bypass of unresolved Q03/Q11.
+    model_2_rules_approved: bool = False
+    model_2_entry_routes: list[str] = field(default_factory=list)
 
     @property
     def effective_auto_trading(self) -> bool:
@@ -559,6 +558,8 @@ def _build_settings() -> Settings:
         model_1_enabled=_env_bool("MODEL_1_ENABLED", default=True),
         model_2_enabled=_env_bool("MODEL_2_ENABLED", default=False),
         model_2_lookback_days=_env_int("MODEL_2_LOOKBACK_DAYS", 3),
+        model_2_rules_approved=_env_bool("MODEL_2_RULES_APPROVED", default=False),
+        model_2_entry_routes=_env_list("MODEL_2_ENTRY_ROUTES", []),
         # --- Web platform -------------------------------------------------- #
         flask_secret_key=_env_str("FLASK_SECRET_KEY"),
         session_cookie_secure=_env_bool("SESSION_COOKIE_SECURE", default=False),

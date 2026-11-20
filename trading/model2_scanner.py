@@ -1,16 +1,9 @@
-"""Model 2 scanner using the existing persistence, alerts and execution pipeline.
+"""Model 2 observation scanner; the existing shared pipeline is unchanged.
 
-The runner opts into live_quotes: candle replay advances consumption and setup
-state without executing historical signals; its existing quote poll authorizes
-live entries after a closed M5 CISD. Standalone/offline scanners evaluate the
-same confirmation from their closed M1 input, with fills at the M5 close.
-
-Consumption tombstones are snapshots in the existing SystemEvent table, keyed
-by asset and broker symbol. They are committed before signals are handled, and
-restored before warm-up, without a schema change. Pending entries are deliberately
-not restored on restart: their underlying consumed levels cannot become new ones.
-The Model 2-only executor adds a session/freshness guard before the shared send
-funnel; the shared AUTO_TRADING hard gate remains untouched.
+Q03/Q11 hard-block all entry routes at the engine, pipeline and executor
+boundaries. V2 SystemEvent snapshots retain consumption and observation locks,
+not executable pending orders. No historic signal, quote or master override can
+turn unresolved observations into live execution. No schema change is needed.
 """
 from __future__ import annotations
 
@@ -24,6 +17,7 @@ from trading.asset_manager import Asset
 from trading import model2_sessions as m2
 from trading.executor import Executor
 from trading.model2 import MODEL_2, Model2Strategy, model_meta
+from trading.model2_policy import execution_blockers
 
 from scanner import AssetScanner
 
@@ -39,11 +33,14 @@ class _Model2Executor(Executor):
         max_age = max(5.0, 2 * self.settings.scanner_poll_interval_ms / 1000.0)
         if model_meta(signal).get("entry_basis") != "live_quote":
             return self._skipped(signal, symbol, lots, "model2_requires_live_quote", now)
-        if (signal.purge_time_ny is None or ny.date() != signal.purge_time_ny.date()
+        if (ny.date() != signal.entry_time_ny.date()
+                or not signal.session_primary
                 or m2.session_key_at(ny) != signal.session_primary):
             return self._skipped(signal, symbol, lots, "model2_session_expired", now)
         if not 0 <= (now - signal.entry_time_utc).total_seconds() <= max_age:
             return self._skipped(signal, symbol, lots, "model2_quote_expired", now)
+        if execution_blockers():
+            return self._skipped(signal, symbol, lots, "model2_unresolved_Q03_Q11", now)
         return super()._send(signal, symbol, lots, now)
 
 
@@ -82,27 +79,43 @@ class Model2Scanner(AssetScanner):
         identity = f"{asset.name}|{self.symbol}"
         self._state_source = "m2_consumed:" + hashlib.sha256(identity.encode()).hexdigest()[:24]
         self._saved_state = ""
+        self._state_signature = ""
+        self._held = False
         if hasattr(self.engine, "restore_consumption"):
             rows = self.repo.recent_events_by_source(self._state_source, limit=1)
             if rows:
-                self.engine.restore_consumption(json.loads(rows[0].message))
+                snapshot = json.loads(rows[0].message)
+                self.engine.restore_consumption(snapshot)
                 self._saved_state = rows[0].message
+                self._state_signature = json.dumps(
+                    {key: value for key, value in snapshot.items() if key != "as_of_utc"},
+                    sort_keys=True, allow_nan=False)
 
     def _persist_consumption(self) -> None:
         if not hasattr(self.engine, "consumption_state"):
             return
-        state = json.dumps(self.engine.consumption_state(), sort_keys=True)
-        if state != self._saved_state:
-            # Commit tombstones BEFORE routing a signal. A persistence failure
-            # must propagate, not permit an entry whose purge can revive later.
-            self.repo.log_event("INFO", self._state_source, state)
+        snapshot = self.engine.consumption_state()
+        semantic = {key: value for key, value in snapshot.items() if key != "as_of_utc"}
+        signature = json.dumps(semantic, sort_keys=True, allow_nan=False)
+        if signature != self._state_signature:
+            state = json.dumps(snapshot, sort_keys=True, allow_nan=False)
+            # Persist semantic transitions, not every wall-clock/quote tick.
+            # On failure the model remains locally held even for standalone use.
+            try:
+                self.repo.log_event("INFO", self._state_source, state)
+            except Exception:
+                self._held = True
+                raise
             self._saved_state = state
+            self._state_signature = signature
 
     def warm(self, candles: list) -> None:
         self.engine.warm(candles)
         self._persist_consumption()
 
     def step(self, candles: list) -> int:
+        if self._held:
+            return 0
         handled = 0
         for candle in sorted(candles, key=lambda c: c.t_utc):
             signals = self.engine.feed(candle)
@@ -114,13 +127,23 @@ class Model2Scanner(AssetScanner):
         return handled
 
     def expire_at(self, t_utc: datetime) -> None:
-        self.engine.expire_at(t_utc)
+        if self._held:
+            return
+        try:
+            self.engine.expire_at(t_utc)
+        except Exception:
+            # The runner calls this outside its per-model catch. Never let a
+            # Model 2 callback failure terminate Model 1 or the shared worker.
+            self._held = True
+            self._emit("[M2] held: clock callback failed")
 
     def feed_quote(self, quote: dict, *, now_utc: datetime | None = None) -> int:
-        if not self.live_quotes:
+        if not self.live_quotes or self._held:
             return 0
         now = now_utc or tu.now_utc()
-        self.engine.expire_at(now)
+        self.expire_at(now)
+        if self._held:
+            return 0
         stamp = quote.get("time_utc")
         last = self.engine.stream.last_m1()
         max_age = max(5.0, 2 * self.settings.scanner_poll_interval_ms / 1000.0)
@@ -140,6 +163,10 @@ class Model2Scanner(AssetScanner):
         return sum(bool(self._on_signal(sig)) for sig in signals)
 
     def _on_signal(self, signal) -> bool:
+        # Independent of engine/config/metadata and injected executors: no
+        # unresolved Model 2 route reaches persistence, alerts, or order sizing.
+        if self._held or execution_blockers():
+            return False
         # The parent's insert is idempotent, but it still sends alerts/orders
         # for an existing row. Close that restart gap for Model 2 only.
         if self.repo.fingerprint_exists(signal.fingerprint()):

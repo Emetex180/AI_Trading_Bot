@@ -137,6 +137,41 @@ def session_bounds_ny(day: date, window: Window) -> tuple[datetime, datetime]:
             midnight + timedelta(minutes=window.end))
 
 
+def trading_day_for_session(day: date, session_key: str,
+                            days: frozenset[int] | tuple[int, ...] | None = None
+                            ) -> date | None:
+    """R02: evening Asia belongs to the following calendar trading day.
+
+    Do not silently roll a Friday evening into Monday. Such exceptional session
+    attribution and holiday calendars remain Q06/Q08; return unknown instead.
+    This accounting helper never changes the shared session/awake schedule.
+    """
+    if session_key not in MODEL_2_SESSION_INDEX:
+        return None
+    candidate = day + timedelta(days=1) if session_key == "m2_asian" else day
+    return candidate if is_trading_day(datetime.combine(candidate, _time()), days) else None
+
+
+def previous_trading_days(day: date, count: int = 3,
+                          days: frozenset[int] | tuple[int, ...] | None = None
+                          ) -> list[date]:
+    """Prior configured weekdays, never 72 hours; not a holiday calendar.
+
+    Missing data cannot certify a holiday or authorize using a fourth older day.
+    Full-session coverage is separately enforced by the engine.
+    """
+    if (not isinstance(count, int) or count < 0 or (days is not None
+            and (not days or any(day not in range(7) for day in days)))):
+        raise ValueError("Trading-day search requires a nonempty valid calendar")
+    result: list[date] = []
+    candidate = day
+    while len(result) < count:
+        candidate -= timedelta(days=1)
+        if is_trading_day(datetime.combine(candidate, _time()), days):
+            result.append(candidate)
+    return result
+
+
 def session_closed_by(window: Window, day: date, as_of_ny: datetime) -> bool:
     """Has this session's instance on ``day`` finished forming by ``as_of_ny``?
 
@@ -184,8 +219,8 @@ def awake_at(ny_dt: datetime,
     :data:`~trading.sessions.OUTSIDE_SESSION_REASON`.
 
     Note this is only about *being awake*. Being inside a Model 2 session is not
-    by itself permission to enter — an entry additionally needs a purge and a
-    break of the purge candle in that session.
+    by itself permission to enter. Purge and retracement may be in different
+    sessions; Q03/Q11 currently block every executable entry route.
     """
     if not is_trading_day(ny_dt, days):
         return False, WEEKEND_REASON

@@ -157,6 +157,17 @@ def _model2_sequence(signal: Signal) -> list[str]:
     low = meta.get("purge_candle_low")
     timeframe = meta.get("timeframe") or "M15"
 
+    if meta.get("ruleset") == "model2-v0.3-observation":
+        # Versioned diagnostic rendering only. The Model 2 scanner does not
+        # broadcast these as approved entry signals while Q03/Q11 are open.
+        return ["", "Sequence (Model 2 — observation only):",
+                _seq("Purge (M5):", f"{source} ({source_date})"),
+                _seq("Purge opening:", _price(meta.get("purge_candle_open"), d)),
+                _seq("CISD close:", str(meta.get("cisd_confirmed_at_ny") or "not observed")),
+                _seq("Gap clearance:", str(meta.get("gap_cleared_at_ny") or "not observed")),
+                _seq("Entry route:", "DISABLED — Q03 / Q11 unresolved"),
+                _seq("Stop policy:", "UNRESOLVED — no execution stop selected")]
+
     # Retain the truthful description when formatting legacy stored signals.
     if signal.direction == "sell":
         trigger = f"trades below {_price(low, d)}"

@@ -1,33 +1,30 @@
-"""Model 2: three-calendar-day session liquidity -> M15 purge -> M5 CISD.
+"""Model 2 v0.3: causal session inventory and five-minute observations.
 
-Only completed sessions from today and the two preceding NY calendar days are
-eligible. Every breach consumes that session extreme, even outside a session.
-The completed M15 purge candle supplies the immutable stop reference. Only full
-M5 candles opening after that purge closes can confirm the shared wick/reclaim
-CISD definition. No opposite-side break or FVG is required.
+R02/R03: three prior trading days, separate Asian trade-day attribution and
+pre-existing prior-day destinations. R13/R15: first M5 purge polarity and a
+subsequent opposite body close through its ORIGINAL opening. R19: observations
+survive session changes; confirmation may occur outside a session.
 
-Historical replay enters at the confirmed M5 close (a zero-spread bar-close
-simulation, not a tick fill). Live scanners wait for a fresh bid/ask observation
-and revalidate geometry at ask for BUY / bid for SELL. Neither path carries a
-setup past its originating session, a stop breach or the CISD waiting window.
-
-TP is the nearest unconsumed session extreme on the correct side of the proposed
-entry, chosen BEFORE RR validation (>= 1.50, or a stricter configured minimum).
-The scanner persists consumption tombstones in the existing event table; replay
-never restores entries anchored to those spent levels. Model 1 is independent.
+Q03/Q11 still prevent EVERY executable entry. Gap/context inputs are explicit
+evidence, not invented detectors. Quote location/clearance and narrative events
+are diagnostics, never fills. No broker partials or protective stops are sent.
+The old geometry/assembly helpers are retained behind the mandatory hold for
+compatibility and later targeted work; they do not implement the new entries.
+Model 1's shared helpers, strategy and execution remain unchanged.
 """
 from __future__ import annotations
-
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from math import isfinite
 from typing import Callable
-
 from config import Settings, get_settings, model_enabled
 
-from . import cisd as cisd_mod
+from .model2_policy import (RULESET, SPEC_SHA256, GapEvidence, Model2Context,
+                            Model2Policy, RiskBudget, execution_blockers,
+                            IMPLEMENTATION_SPEC_VERSION, IMPLEMENTATION_SPEC_SHA256,
+                            entry_route_policies)
 
 from . import model2_sessions as m2
 from .asset_manager import Asset
@@ -45,12 +42,16 @@ from .stream import BarsStream
 # Identity
 # --------------------------------------------------------------------------- #
 #: Purge and confirmation timeframes are fixed, independent of Model 1 settings.
-TIMEFRAME = "M15"
+TIMEFRAME = "M5"
 CISD_TIMEFRAME = "M5"
 TRIGGER_TIMEFRAME = CISD_TIMEFRAME
 
-#: Length of the purge candle, used to place the instant it finishes forming.
+#: Session-map aggregation only; purge and CISD both use M5.
 M15_MINUTES = 15
+M5_MINUTES = 5
+ENTRY_BLOCKED = "ENTRY_BLOCKED_UNRESOLVED"
+OBSERVATION_LOCKED = "OBSERVATION_LOCKED"
+REASSESSMENT_REQUIRED = "REASSESSMENT_REQUIRED"
 
 # --------------------------------------------------------------------------- #
 # Setup states (the lifecycle above, as string constants)
@@ -89,8 +90,9 @@ _LOW_KIND = "SESSION_LOW"
 #: structure the strategy module bounds with its own cap.
 TRIGGERED_ID_CAP = 5000
 
-#: Calendar days INCLUDING today. This is a strategy invariant, not a tuning knob.
+#: Prior trading days EXCLUDING today (R02). Legacy setting remains readable.
 DEFAULT_LOOKBACK_DAYS = 3
+# Existing operator safety floor, not a source-derived Model 2 rule.
 MINIMUM_RR = 1.50
 
 
@@ -112,6 +114,7 @@ class SessionLevel:
     source_label: str          # "London"
     source_date: str           # NY date the session ran on, "YYYY-MM-DD"
     formed_at_ny: datetime     # the instant the session closed
+    trading_date: str = ""     # separate from legacy calendar-date identity
 
     @property
     def identity(self) -> str:
@@ -158,13 +161,24 @@ class _Setup:
     purge_close_utc: datetime      # when the purge candle finished forming
     session_key: str               # the session the purge occurred in
     session_date: date             # ...and the NY day it ran on
-    stop_price: float             # buffered, tick-aligned M15 anchor; immutable
+    stop_price: float | None      # Q07/Q14 unresolved; no initial stop selected
     confirmation: Candle | None = None
     state: str = PURGE_CANDLE_IDENTIFIED
+    purge_open: float = 0.0
+    observed_high: float = 0.0
+    observed_low: float = 0.0
+    destinations: list[SessionLevel] = field(default_factory=list)
+    opposing_gap: GapEvidence | None = None
+    gap_cleared_at: datetime | None = None
+    associated_open_cleared_at: datetime | None = None
+    entry_observation: dict = field(default_factory=dict)
+    events: dict[str, dict] = field(default_factory=dict)
+    locked: bool = False
+    risk_budget: RiskBudget | None = None
 
     @property
-    def sl_price(self) -> float:
-        """Stop beyond the original M15 extreme, never the CISD candle."""
+    def sl_price(self) -> float | None:
+        """No fabricated stop while extreme/buffer policy remains unresolved."""
         return self.stop_price
 
 
@@ -195,6 +209,10 @@ class Model2Strategy:
         self.asset = asset
         self.stream = BarsStream(server_offset_hours=server_offset_hours)
         self.log = log
+        self.policy = Model2Policy.from_settings(cfg, asset)
+        self._context: Model2Context | None = None
+        self._holds: set[str] = set()
+        self._restore_watermark: datetime | None = None
 
         def asset_setting(key: str, fallback):
             return asset.settings_value(key, fallback, cfg)
@@ -206,8 +224,8 @@ class Model2Strategy:
         self.sl_min_offset_ticks = max(1.0, float(asset_setting(
             "sl_min_offset_ticks", cfg.sl_min_offset_ticks)))
         self.quote_max_age = max(5.0, 2 * cfg.scanner_poll_interval_ms / 1000.0)
-        # Keep the legacy settings field readable, but never widen/shorten this
-        # model's specified three-calendar-day window.
+        # Retain the legacy field, but use R02's previous THREE trading days.
+        # Holiday/feed exceptions remain explicit policy gaps, not guessed dates.
         self.lookback_days = DEFAULT_LOOKBACK_DAYS
         self.trading_days: frozenset[int] = parse_trading_days(
             asset_setting("trading_days", getattr(cfg, "trading_days", None)))
@@ -242,9 +260,8 @@ class Model2Strategy:
         )
 
         # --- setup state --------------------------------------------------- #
-        # One pending premise per direction: a buy-side purge produces a SELL
-        # premise and a sell-side purge a BUY one, exactly as Model 1 keeps one
-        # episode per direction. Two independent events, never one duplicated.
+        # Keep at most one observational narrative for this asset. Competing
+        # purges are recorded as Q20 holds, never silently replaced or traded.
         self._setups: dict[str, _Setup] = {}
         self._last_state: dict[str, str] = {"buy": WAITING, "sell": WAITING}
         self._triggered: set[str] = set()
@@ -265,6 +282,98 @@ class Model2Strategy:
         #: The pool's day list only changes when the NY date does.
         self._days_key: date | None = None
         self._days: list[date] = []
+
+    def set_context(self, context: Model2Context) -> None:
+        """Inject explicit evidence; no production context provider is implied."""
+        if context.asset != self.asset.name:
+            raise ValueError("Context belongs to another asset")
+        self._context = context
+
+    def entry_blockers(self, direction: str = "") -> tuple[str, ...]:
+        reasons = [*execution_blockers(), *sorted(self._holds),
+                   "unresolved_context_gap_entry_stop_policy_Q04_Q12_Q13_Q14"]
+        setup = self._setups.get(direction)
+        if setup is not None:
+            if setup.opposing_gap is None:
+                reasons.append("missing_opposing_M5_gap_R14")
+            if setup.locked:
+                reasons.append("narrative_locked_R25")
+            if not any(item.identity not in self._consumed for item in setup.destinations):
+                reasons.append("original_destination_unavailable_R03")
+        return tuple(reasons)
+
+    def _directional_gaps(self, setup: _Setup, at_utc: datetime) -> tuple[GapEvidence, ...]:
+        """Causally available R17 observations only, not selected entry zones."""
+        context = self._context
+        if not setup.confirmation or not context or not context.available(self.asset.name, at_utc):
+            return ()
+        confirmed_at = setup.confirmation.t_utc + timedelta(minutes=5)
+        return tuple(gap for gap in context.gaps
+                     if gap.timeframe == "M5"
+                     and gap.direction == ("bullish" if setup.direction == "buy" else "bearish")
+                     and confirmed_at <= gap.known_at <= at_utc)
+
+    def observations(self, direction: str) -> dict:
+        """Read-only diagnostic contract; never an APPROVED Signal."""
+        setup = self._setups.get(direction)
+        base = {"model": MODEL_2, "ruleset": RULESET, "spec_sha256": SPEC_SHA256,
+                "executable": False, "entry_blockers": list(self.entry_blockers(direction)),
+                "implementation_spec_version": IMPLEMENTATION_SPEC_VERSION,
+                "implementation_spec_sha256": IMPLEMENTATION_SPEC_SHA256,
+                "entry_route_policies": [dict(self._json_value(asdict(policy)),
+                    executable=policy.executable,
+                    requested=policy.runtime_route in self.policy.requested_routes)
+                    for policy in entry_route_policies()]}
+        if setup is None:
+            return dict(base, state=self.state(direction))
+        row = self._json_value(asdict(setup))
+        directional = [self._json_value(asdict(gap)) for gap in
+                       self._directional_gaps(setup, self._as_of_utc)] if self._as_of_utc else []
+        return dict(base, **row,
+                    observation_id=build_setup_id(self.asset.name, direction,
+                        setup.purge_time_utc, None, None,
+                        model=f"{MODEL_2}|{RULESET}|{setup.level.identity}"),
+                    cisd_confirmed_at_utc=self._json_value(
+                        setup.confirmation.t_utc + timedelta(minutes=5) if setup.confirmation else None),
+                    directional_gap_observations=directional,
+                    protection_required=any(e["kind"] == "partial_executed" for e in setup.events.values()))
+
+    def record_simulated_event(self, direction: str, *, event_id: str,
+                               kind: str, at_utc: datetime) -> bool:
+        """R22–R25 state tests only: no broker callback or actual fill is claimed.
+
+        Reset criteria/zone thresholds are not inferred. Explicit simulation
+        events can lock or request reassessment; none can authorize re-entry.
+        """
+        allowed = {"daily_objective_reached", "partial_executed", "protective_exit",
+                   "destination_reached", "origin_breached"}
+        setup = self._setups[direction]
+        if (not event_id or kind not in allowed or at_utc.tzinfo is not None
+                or self._as_of_utc is None or not setup.purge_close_utc <= at_utc <= self._as_of_utc):
+            raise ValueError("Invalid or future simulated narrative event")
+        event = {"kind": kind, "at_utc": at_utc.isoformat(), "source": "simulation"}
+        if event_id in setup.events:
+            if setup.events[event_id] != event:
+                raise ValueError("Conflicting narrative event identity")
+            return False
+        setup.events[event_id] = event
+        if kind == "daily_objective_reached":
+            setup.locked = True
+            setup.state = OBSERVATION_LOCKED
+        elif kind in {"destination_reached", "origin_breached"}:
+            setup.locked = True
+            setup.state = REASSESSMENT_REQUIRED  # Q17: no automatic opposite order/reset
+        return True
+
+    def reserve_simulated_risk(self, direction: str, *, total, amount) -> None:
+        """Explicit R21 arithmetic, never an order or permission to scale in."""
+        setup = self._setups[direction]
+        if setup.locked:
+            raise ValueError("Narrative is locked")
+        budget = setup.risk_budget or RiskBudget(total)
+        if budget.total != Decimal(str(total)):
+            raise ValueError("Cannot change predetermined setup risk")
+        setup.risk_budget = budget.reserve(amount)
 
     # ------------------------------------------------------------------ #
     # Introspection (read-only; the scanner and dashboard poll these)
@@ -321,13 +430,15 @@ class Model2Strategy:
         if not self.enabled:
             return []
         observed = candle.t_utc + timedelta(minutes=1)
-        # Stops and pool consumption during confirmation are known before entry.
+        if self._restore_watermark is not None and observed <= self._restore_watermark:
+            # Rebuild only the candle cache, not the restored narrative's past.
+            self._finalize_m15(candle)
+            return []
         self._invalidate_stops(candle)
         self._consume(candle, observed)
         self._finalize_m15(candle)
         signals = self._confirm_m5(candle)
         self._as_of_utc = max(observed, self._as_of_utc or observed)
-        self.expire_at(self._as_of_utc)
         return signals
 
     def _finalize_m15(self, candle: Candle) -> None:
@@ -337,28 +448,27 @@ class Model2Strategy:
         buckets cannot establish exact purge extremes; their levels stay spent.
         """
         start = candle.t_utc - timedelta(minutes=epoch_minute(candle.t_utc) % 15)
-        for old in list(self._bucket_purges):
-            if old < start:
-                self._bucket_purges.pop(old)
         if epoch_minute(candle.t_utc) % 15 != 14:
             return
         minutes = self.stream.m1[-15:]
         if len(minutes) != 15 or any(
                 c.t_utc != start + timedelta(minutes=i)
                 for i, c in enumerate(minutes)):
-            self._bucket_purges.pop(start, None)
             return
         bar = Candle(start, tu.utc_to_ny(start), minutes[0].open,
                      max(c.high for c in minutes), min(c.low for c in minutes),
                      minutes[-1].close, sum(c.volume for c in minutes))
         self._closed_m15.append(bar)
-        self._on_m15_closed(bar)
 
     def _consume(self, candle: Candle, observed_utc: datetime) -> None:
         """Spend only breached levels, inside OR outside a trading session."""
         start = candle.t_utc - timedelta(
-            minutes=epoch_minute(candle.t_utc) % 15,
+            minutes=epoch_minute(candle.t_utc) % 5,
             seconds=candle.t_utc.second, microseconds=candle.t_utc.microsecond)
+        for old in list(self._bucket_purges):
+            if old < start:
+                self._bucket_purges.pop(old)
+                self._holds.add("incomplete_first_purge_M5")
         for level in self._levels_as_of(candle.t_ny):
             crossed = (candle.high > level.price if level.buy_side
                        else candle.low < level.price)
@@ -381,69 +491,158 @@ class Model2Strategy:
             return []
         self._last_quote = key
         candle = Candle(t_utc, tu.utc_to_ny(t_utc), bid, bid, bid, bid)
-        self._invalidate_stops(Candle(t_utc, candle.t_ny, bid, ask, bid, bid))
+        # Chart extrema use bid like the OHLC feed; retain ask separately for
+        # quote-side observations, never blend it into a future stop anchor.
+        self._invalidate_stops(candle)
         self._consume(candle, t_utc)
-        signals = []
-        for direction, setup in list(self._setups.items()):
+        for direction, setup in self._setups.items():
             if setup.confirmation is None:
                 continue
             confirmed_at = setup.confirmation.t_utc + timedelta(minutes=5)
-            if not 0 <= (t_utc - confirmed_at).total_seconds() <= self.quote_max_age:
+            if t_utc < confirmed_at:
                 continue
-            signal = self._finish_entry(setup, candle,
-                                        ask if direction == "buy" else bid,
-                                        live_quote=True)
-            if signal is not None:
-                signals.append(signal)
+            price = ask if direction == "buy" else bid
+            context = self._context
+            setup.entry_observation = {
+                "time_utc": t_utc.isoformat(), "quote_price": price,
+                "bid": bid, "ask": ask, "chart_extreme_basis": "bid",
+                "entry_session": m2.session_key_at(candle.t_ny),
+                "in_session": self._session_still_open(setup, candle.t_ny),
+                "correct_range_half": (context.location(direction, price) if context
+                    and context.available(self.asset.name, t_utc) else None),
+                "at_purge_open": price == setup.purge_open,
+                "at_associated_open": (price == setup.opposing_gap.associated_open
+                    if setup.opposing_gap and setup.opposing_gap.associated_open is not None else None),
+                "inside_opposing_gap": (setup.opposing_gap.lower <= price <= setup.opposing_gap.upper
+                    if setup.opposing_gap else None),
+                "inside_directional_gaps": [self._json_value(asdict(gap)) for gap in
+                    self._directional_gaps(setup, t_utc) if gap.lower <= price <= gap.upper],
+                "executable": False,
+            }
         self._as_of_utc = t_utc
-        return signals
+        return []  # Q03/Q11: observations must never become executable signals.
 
     def expire_at(self, t_utc: datetime) -> None:
-        """Clock-driven expiry also works when no candles/quotes arrive."""
-        ny = tu.utc_to_ny(t_utc)
-        for direction, setup in list(self._setups.items()):
-            if not self._session_still_open(setup, ny):
-                self._expire(direction, "the originating session ended")
-            elif setup.confirmation is not None:
-                closed = setup.confirmation.t_utc + timedelta(minutes=5)
-                if (t_utc - closed).total_seconds() > self.quote_max_age:
-                    self._expire(direction, "no fresh quote after M5 CISD")
-            else:
-                deadline = setup.purge_close_utc + timedelta(minutes=5 * self.max_cisd_candles)
-                # The runner checks the clock BEFORE polling newly closed bars.
-                # Give the final eligible M5 close its normal quote-freshness
-                # budget to arrive, but never accept a candle after the deadline.
-                processed_deadline = self._as_of_utc is not None and self._as_of_utc >= deadline
-                if t_utc >= deadline and (processed_deadline or
-                        (t_utc - deadline).total_seconds() > self.quote_max_age):
-                    self._expire(direction, "no M5 CISD within the waiting window")
+        """R19/R25: time alone does not terminate a narrative.
+
+        Called outside the runner's per-model try block; no I/O or stateful
+        replay watermark update here. Quote/context freshness is checked at use.
+        """
+        return None
+
+    @staticmethod
+    def _json_value(value):
+        if isinstance(value, (datetime, date)):
+            return value.isoformat()
+        if isinstance(value, Decimal):
+            return str(value)
+        if isinstance(value, dict):
+            return {key: Model2Strategy._json_value(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [Model2Strategy._json_value(item) for item in value]
+        return value
 
     def consumption_state(self) -> dict:
-        """Small durable tombstone snapshot; no pending entries are restored."""
-        if self._as_of_utc is not None:
-            oldest = min(self._pool_days(tu.utc_to_ny(self._as_of_utc).date())).isoformat()
-            self._consumed = {key: stamp for key, stamp in self._consumed.items()
-                              if key.split("/", 1)[0] >= oldest}
-        return {"version": 1, "consumed": {
-            key: stamp.isoformat() for key, stamp in sorted(self._consumed.items())}}
+        """V2 adds observation narratives; no pending order or execution authority.
+
+        Legacy calendar-date tombstone IDs stay stable. Never prune active
+        narrative references just because the rolling unused pool moved on.
+        """
+        setups = {}
+        for direction, setup in self._setups.items():
+            row = asdict(setup)
+            row.pop("entry_observation")  # ephemeral quote diagnostics, not fills
+            setups[direction] = self._json_value(row)
+        return {
+            "version": 2, "ruleset": RULESET, "spec_sha256": SPEC_SHA256,
+            "asset": self.asset.name, "as_of_utc": self._json_value(self._as_of_utc),
+            "consumed": {key: stamp.isoformat() for key, stamp in sorted(self._consumed.items())},
+            "setups": setups, "holds": sorted(self._holds),
+            "unfinalized_purge": bool(self._bucket_purges),
+            "last_state": dict(self._last_state), "executable": False,
+        }
 
     def restore_consumption(self, state: dict) -> None:
-        if state.get("version") != 1:
+        """Fail closed on unknown state; old tombstones are not complete narratives."""
+        version = state.get("version")
+        if version not in (1, 2):
             raise ValueError("Unsupported Model 2 consumption state")
-        self._consumed.update({key: datetime.fromisoformat(stamp)
-                               for key, stamp in state["consumed"].items()})
-        self._setups.clear()
+        consumed = {key: datetime.fromisoformat(stamp)
+                    for key, stamp in state["consumed"].items()}
+        if any(stamp.tzinfo is not None for stamp in consumed.values()):
+            raise ValueError("Invalid Model 2 state clock")
+        setups = {}
+        watermark = None
+        if version == 2:
+            if (state.get("ruleset") != RULESET or state.get("spec_sha256") != SPEC_SHA256
+                    or state.get("asset") != self.asset.name or state.get("executable") is not False):
+                raise ValueError("Incompatible Model 2 narrative snapshot")
+            watermark = datetime.fromisoformat(state["as_of_utc"]) if state["as_of_utc"] else None
+            if watermark is not None and watermark.tzinfo is not None:
+                raise ValueError("Invalid Model 2 snapshot watermark")
+            def level(row):
+                return SessionLevel(**dict(row, formed_at_ny=datetime.fromisoformat(row["formed_at_ny"])))
+            for direction, saved in state["setups"].items():
+                row = dict(saved)
+                if direction not in ("buy", "sell") or row["direction"] != direction:
+                    raise ValueError("Invalid Model 2 narrative direction")
+                row["level"] = level(row["level"])
+                row["destinations"] = [level(item) for item in row["destinations"]]
+                for key in ("purge_time_utc", "purge_time_ny", "purge_close_utc",
+                            "gap_cleared_at", "associated_open_cleared_at"):
+                    row[key] = datetime.fromisoformat(row[key]) if row[key] else None
+                row["session_date"] = date.fromisoformat(row["session_date"])
+                if row["confirmation"]:
+                    candle = dict(row["confirmation"])
+                    for key in ("t_utc", "t_ny"):
+                        candle[key] = datetime.fromisoformat(candle[key])
+                    row["confirmation"] = Candle(**candle)
+                if row["opposing_gap"]:
+                    gap = dict(row["opposing_gap"])
+                    for key in ("formed_at", "known_at"):
+                        gap[key] = datetime.fromisoformat(gap[key])
+                    row["opposing_gap"] = GapEvidence(**gap)
+                if row["risk_budget"]:
+                    row["risk_budget"] = RiskBudget(**row["risk_budget"])
+                if watermark is None or row["purge_close_utc"] > watermark:
+                    raise ValueError("Narrative is newer than snapshot")
+                confirmed = row["confirmation"]
+                if confirmed is not None and (confirmed.t_utc < row["purge_close_utc"]
+                        or confirmed.t_utc + timedelta(minutes=5) > watermark):
+                    raise ValueError("Confirmation is outside the observed narrative")
+                for key in ("gap_cleared_at", "associated_open_cleared_at"):
+                    if row[key] is not None and not row["purge_close_utc"] <= row[key] <= watermark:
+                        raise ValueError("Clearance is outside the observed narrative")
+                setups[direction] = _Setup(**row)
+        # Publish only after successful decoding; no partly restored authority.
+        self._consumed.update(consumed)
+        self._setups = setups
         self._bucket_purges.clear()
+        self._as_of_utc = self._restore_watermark = watermark
+        self._holds.update(state.get("holds", []))
+        self._last_state.update(state.get("last_state", {}))
+        if state.get("unfinalized_purge"):
+            self._holds.add("incomplete_first_purge_restart")
+        if version == 1:
+            self._holds.add("legacy_state_requires_reconciliation_Q17")
 
     # ------------------------------------------------------------------ #
     # The liquidity pool
     # ------------------------------------------------------------------ #
     def _pool_days(self, today: date) -> list[date]:
-        """Today, yesterday, and the day before, including weekends."""
+        """Current trading day plus the previous three configured trading days."""
         if self._days_key != today:
-            self._days = [today - timedelta(days=i) for i in range(self.lookback_days)]
+            self._days = [today, *m2.previous_trading_days(today, self.lookback_days, self.trading_days)]
             self._days_key = today
         return self._days
+
+    def _inventory_day(self, ny_dt: datetime) -> date:
+        window = m2.session_at(ny_dt)
+        if window is not None:
+            trade_day = m2.trading_day_for_session(ny_dt.date(), window.key, self.trading_days)
+            if trade_day is not None:
+                return trade_day
+        return ny_dt.date()
 
     def _rebuild_level_cache(self) -> None:
         """Every session extreme with data over the pool's day window.
@@ -459,14 +658,20 @@ class Model2Strategy:
             self._level_cache = []
             return
 
-        days = self._pool_days(m15[-1].t_ny.date())
-        pool = self._m15_from(m15, min(days))
+        days = self._pool_days(self._inventory_day(m15[-1].t_ny))
+        oldest = min(days) - timedelta(days=1)  # preceding evening's Asia
+        pool = self._m15_from(m15, oldest)
 
         cached: list[SessionLevel] = []
         observed_buckets = {c.t_utc for c in pool}
-        for day in days:
+        calendar_days = [oldest + timedelta(days=i)
+                         for i in range((m15[-1].t_ny.date() - oldest).days + 1)]
+        for day in calendar_days:
             day_key = day.strftime("%Y-%m-%d")
             for window in m2.MODEL_2_SESSIONS:
+                trade_day = m2.trading_day_for_session(day, window.key, self.trading_days)
+                if trade_day not in days:
+                    continue
                 opened_at, closed_at = m2.session_bounds_ny(day, window)
                 # A warm-up starting mid-session cannot know that full range.
                 if self.stream.m1[0].t_utc > tu.ny_to_utc(opened_at):
@@ -484,9 +689,9 @@ class Model2Strategy:
                 high, low = extremes
                 closed_at = m2.session_bounds_ny(day, window)[1]
                 cached.append(SessionLevel(_HIGH_KIND, high, window.key,
-                                           window.label, day_key, closed_at))
+                                           window.label, day_key, closed_at, trade_day.isoformat()))
                 cached.append(SessionLevel(_LOW_KIND, low, window.key,
-                                           window.label, day_key, closed_at))
+                                           window.label, day_key, closed_at, trade_day.isoformat()))
         self._level_cache = cached
 
     @staticmethod
@@ -516,40 +721,42 @@ class Model2Strategy:
         if key != self._level_cache_key:
             self._rebuild_level_cache()
             self._level_cache_key = key
-        days = {day.isoformat() for day in self._pool_days(as_of_ny.date())}
+        days = {day.isoformat() for day in self._pool_days(self._inventory_day(as_of_ny))}
         as_of_utc = tu.ny_to_utc(as_of_ny)
         return [lvl for lvl in self._level_cache
-                if lvl.source_date in days and lvl.formed_at_ny <= as_of_ny
+                if lvl.trading_date in days and lvl.formed_at_ny <= as_of_ny
                 and (lvl.identity not in self._consumed
                      or self._consumed[lvl.identity] > as_of_utc)]
 
     # ------------------------------------------------------------------ #
-    # Step 1 — the purge (detected on a closed M15 candle)
+    # Step 1 — first complete M5 purge, never relabel a later candle
     # ------------------------------------------------------------------ #
-    def _on_m15_closed(self, candle: Candle) -> None:
-        # Every Model 2 window opens and closes on a quarter hour (20:00, 24:00,
-        # 01:00, 06:00, 07:00, 11:00, 13:00, 17:00), so a 15-minute candle can
-        # never straddle a boundary and its opening instant alone settles which
-        # session it belongs to.
+    def _on_m5_closed(self, candle: Candle) -> None:
         levels = self._bucket_purges.pop(candle.t_utc, [])
         window = m2.session_at(candle.t_ny)
         if window is None or not is_trading_day(candle.t_ny, self.trading_days):
-            # Consumption was already recorded, including out-of-session bars.
+            return  # outside-session breaches are still consumed
+        if m2.trading_day_for_session(candle.t_ny.date(), window.key, self.trading_days) is None:
+            if levels:
+                self._holds.add("unresolved_session_trading_day_Q06")
             return
-        buyside = [lvl for lvl in levels if lvl.buy_side]
-        sellside = [lvl for lvl in levels if not lvl.buy_side]
-
-        if buyside:
-            self._start_setup(_DIRECTION_FOR_SIDE[BUYSIDE],
-                              self._furthest(buyside, BUYSIDE), candle, window)
-        if sellside:
-            self._start_setup(_DIRECTION_FOR_SIDE[SELLSIDE],
-                              self._furthest(sellside, SELLSIDE), candle, window)
+        if len(levels) > 1:
+            self._holds.add("competing_purge_levels_Q20")
+            return  # no inherited furthest/newest choice
+        for level in levels:
+            direction = "sell" if level.buy_side else "buy"
+            valid_body = candle.close > candle.open if direction == "sell" else candle.close < candle.open
+            if not valid_body:
+                self._last_state[direction] = INVALIDATED
+                self._reject("R13 first M5 purge has wrong polarity (or doji)")
+                continue
+            self._start_setup(direction, level, candle, window)
 
     @staticmethod
     def _furthest(levels: list[SessionLevel], side: str) -> SessionLevel:
-        """Which of several levels one candle took is the one that counts.
+        """Legacy cascade helper, retained but NOT used by v0.3 observations.
 
+        Q20 has not approved this old furthest/newest precedence policy.
         A candle can sweep a cascade of resting levels at once (a London low and
         a previous day's NY AM low sitting a few points apart). The level
         anchored on is the one furthest along the sweep — the highest high of an
@@ -569,46 +776,56 @@ class Model2Strategy:
 
     def _start_setup(self, direction: str, level: SessionLevel, candle: Candle,
                      window) -> None:
-        """Create (or replace) this direction's pending setup."""
-        existing = self._setups.get(direction)
-        if existing is not None:
-            # A fresher purge supersedes a premise that has not filled yet. The
-            # older one is only ever *replaced*, never carried alongside, so a
-            # direction holds at most one live premise and a cascade of purges
-            # cannot become a flurry of entries.
-            self._log(f"a {level.label} level was purged while a {direction} "
-                      f"setup from {tu.format_ny_12h(existing.purge_time_ny)} NY was still "
-                      f"pending — replacing it")
-
+        """Record a premise; no replacement, entry, stop choice or target refresh."""
+        if self._setups:
+            self._holds.add("competing_narrative_Q20")
+            return
+        closed = candle.t_utc + timedelta(minutes=5)
+        today = self._inventory_day(candle.t_ny)
+        previous = {day.isoformat() for day in m2.previous_trading_days(today, 3, self.trading_days)}
+        # Record all existing eligible destinations, not an invented final target
+        # for a not-yet-selected entry route. Current price is only a framing reference.
+        destinations = [item for item in self._levels_as_of(tu.utc_to_ny(closed))
+                        if item.trading_date in previous and (
+                            item.buy_side and item.price > candle.close if direction == "buy"
+                            else not item.buy_side and item.price < candle.close)]
+        if not destinations:
+            self._last_state[direction] = INVALIDATED
+            self._reject("R03 no unused opposing prior-day destination at framing")
+            return
+        gap = None
+        context = self._context
+        if context and context.available(self.asset.name, closed):
+            gaps = [item for item in context.gaps if item.timeframe == "M5"
+                    and item.direction == ("bearish" if direction == "buy" else "bullish")
+                    and item.known_at <= closed and item.formed_at <= candle.t_utc]
+            if len(gaps) == 1:
+                gap = gaps[0]
+            elif len(gaps) > 1:
+                self._holds.add("opposing_gap_selection_Q12")
         setup = _Setup(
-            direction=direction,
-            level=level,
-            purge_high=candle.high,
-            purge_low=candle.low,
-            purge_time_utc=candle.t_utc,
-            purge_time_ny=candle.t_ny,
-            purge_close_utc=candle.t_utc + timedelta(minutes=M15_MINUTES),
-            session_key=window.key,
-            session_date=candle.t_ny.date(),
-            stop_price=self._stop_price(candle, direction),
+            direction=direction, level=level,
+            purge_high=candle.high, purge_low=candle.low,
+            purge_open=candle.open, observed_high=candle.high, observed_low=candle.low,
+            purge_time_utc=candle.t_utc, purge_time_ny=candle.t_ny,
+            purge_close_utc=closed, session_key=window.key,
+            session_date=candle.t_ny.date(), stop_price=None,
+            destinations=destinations, opposing_gap=gap,
         )
         self._setups[direction] = setup
         self._last_state[direction] = PURGE_CANDLE_IDENTIFIED
-        self._log_setup_block(setup, window)
+        self._log(f"R13 {direction} first M5 purge observed; entry blocked by Q03/Q11")
 
     # ------------------------------------------------------------------ #
-    # Step 2 — closed M5 CISD, using the unchanged shared reclaim detector
+    # Step 2 — closed M5 through the original opening (shared CISD unchanged)
     # ------------------------------------------------------------------ #
     def _invalidate_stops(self, candle: Candle) -> None:
-        for direction, setup in list(self._setups.items()):
-            if candle.t_utc < setup.purge_close_utc:
-                continue
-            hit = (candle.low <= setup.sl_price if direction == "buy"
-                   else candle.high >= setup.sl_price)
-            if hit:
-                self._setups.pop(direction)
-                self._last_state[direction] = INVALIDATED
-                self._reject("M15-anchored stop breached before entry")
+        # Q07/Q14: observe extensions separately, never invent a frozen stop or
+        # invalidate simply because a later pre-entry candle makes a deeper low.
+        for setup in self._setups.values():
+            if candle.t_utc >= setup.purge_close_utc:
+                setup.observed_high = max(setup.observed_high, candle.high)
+                setup.observed_low = min(setup.observed_low, candle.low)
 
     def _confirm_m5(self, candle: Candle) -> list[Signal]:
         if epoch_minute(candle.t_utc) % 5 != 4:
@@ -619,47 +836,51 @@ class Model2Strategy:
         if len(minutes) != 5 or any(
                 c.t_utc != start + timedelta(minutes=i)
                 for i, c in enumerate(minutes)):
+            if self._bucket_purges.pop(start, None):
+                self._holds.add("incomplete_first_purge_M5")
             return []
         bar = Candle(start, tu.utc_to_ny(start), minutes[0].open,
                      max(c.high for c in minutes), min(c.low for c in minutes),
                      minutes[-1].close, sum(c.volume for c in minutes))
         closed = candle.t_utc + timedelta(minutes=1)
-        signals = []
-        for direction, setup in list(self._setups.items()):
-            if setup.confirmation is not None or start < setup.purge_close_utc:
+        self._on_m5_closed(bar)
+        for direction, setup in self._setups.items():
+            if start < setup.purge_close_utc:
                 continue
-            if (not self._session_still_open(setup, tu.utc_to_ny(closed))
-                    or closed > setup.purge_close_utc + timedelta(minutes=5 * self.max_cisd_candles)):
-                self._expire(direction, "session or M5 CISD waiting window ended")
-                continue
-            setup.state = WAITING_FOR_CISD
-            confirmed = cisd_mod.confirm(
-                [bar], setup.level.price, direction,
-                after_time_utc=setup.purge_close_utc,
-                params=cisd_mod.CISDParams(max_candles=1))
-            if confirmed is None:
-                continue
-            setup.confirmation = bar
-            setup.state = CISD_CONFIRMED
-            self._log(f"{direction.upper()} M5 CISD confirmed at "
-                      f"{tu.format_ny_stamp(tu.utc_to_ny(closed))} NY")
-            if not self.quote_entries:
-                observation = Candle(closed, tu.utc_to_ny(closed), bar.close,
-                                     bar.close, bar.close, bar.close)
-                signal = self._finish_entry(setup, observation, bar.close)
-                if signal is not None:
-                    signals.append(signal)
-        return signals
+            if setup.confirmation is None:
+                confirmed = (bar.close > bar.open and bar.close > setup.purge_open
+                             if direction == "buy" else
+                             bar.close < bar.open and bar.close < setup.purge_open)
+                if confirmed:
+                    setup.confirmation = bar
+                    if not setup.locked:
+                        setup.state = ENTRY_BLOCKED
+                    self._log(f"R15 {direction} opening CISD observed at {closed}; Q03/Q11 block entry")
+                elif not setup.locked:
+                    setup.state = WAITING_FOR_CISD
+            # Independent observations, never an invented confirmation AND/OR.
+            gap = setup.opposing_gap
+            if gap is not None and gap.known_at <= closed:
+                cleared = bar.close > gap.upper if direction == "buy" else bar.close < gap.lower
+                if cleared and setup.gap_cleared_at is None:
+                    setup.gap_cleared_at = closed
+                if gap.associated_open is not None:
+                    passed = bar.close > gap.associated_open if direction == "buy" else bar.close < gap.associated_open
+                    if passed and setup.associated_open_cleared_at is None:
+                        setup.associated_open_cleared_at = closed
+        return []
 
     def _finish_entry(self, setup: _Setup, candle: Candle, entry: float, *,
                       live_quote: bool = False) -> Signal | None:
+        if execution_blockers():
+            return None  # Do not consume the narrative on a disabled route.
         signal = self._build_signal(setup, candle, entry=entry, live_quote=live_quote)
         self._setups.pop(setup.direction, None)
         self._last_state[setup.direction] = ENTRY_TRIGGERED if signal else INVALIDATED
         return signal
 
     def _stop_price(self, candle: Candle, direction: str) -> float:
-        """At least one tick beyond M15, using the existing offset setting.
+        """Legacy rounding helper, not a selected v0.3 initial stop policy.
 
         Round outward onto the broker tick grid; registry digits are the same
         offline fallback Model 1 uses. Unknown precision cannot invent a stop.
@@ -679,20 +900,14 @@ class Model2Strategy:
         return self._price(float(value))
 
     def _session_still_open(self, setup: _Setup, ny_dt: datetime) -> bool:
-        """Is ``ny_dt`` inside the very session the purge happened in?
+        """R19 entry-session membership, independent of the purge's session.
 
-        The hard rule of the model: an entry may only be taken in its own
-        session, on its own New York day. 05:59 is a valid entry for a London
-        purge and 06:00 is not — the window itself answers the question, so
-        there is no separate deadline to drift out of step with the session
-        table.
+        Kept under the existing private name to avoid changing adapter callers.
+        This is only a timing observation, not an entry authorization.
         """
-        if ny_dt.date() != setup.session_date:
-            return False
-        window = m2.MODEL_2_SESSION_INDEX.get(setup.session_key)
-        if window is None:  # pragma: no cover — keys come from the table itself
-            return False
-        return window.contains(ny_dt.hour * 60 + ny_dt.minute)
+        return (is_trading_day(ny_dt, self.trading_days)
+                and m2.session_at(ny_dt) is not None
+                and not setup.locked)
 
     # ------------------------------------------------------------------ #
     # Entry construction
@@ -700,6 +915,10 @@ class Model2Strategy:
     def _build_signal(self, setup: _Setup, candle: Candle, *,
                       entry: float | None = None, live_quote: bool = False
                       ) -> Signal | None:
+        # Retained legacy assembly is unreachable while Q03/Q11 are open.
+        # No configuration/metadata value can bypass this boundary.
+        if execution_blockers():
+            return None
         direction = setup.direction
         if setup.confirmation is None or not self._session_still_open(setup, candle.t_ny):
             return None
@@ -826,6 +1045,10 @@ class Model2Strategy:
         """
         return json.dumps({
             "model": MODEL_2,
+            "ruleset": RULESET,
+            "spec_sha256": SPEC_SHA256,
+            "executable": False,
+            "entry_blockers": list(self.entry_blockers(setup.direction)),
             "timeframe": TIMEFRAME,
             "direction": setup.direction,
             "liquidity_side": setup.level.side,
@@ -833,18 +1056,25 @@ class Model2Strategy:
             "liquidity_source_session": setup.level.source_session,
             "liquidity_source_session_label": setup.level.source_label,
             "liquidity_source_date": setup.level.source_date,
+            "liquidity_trading_date": setup.level.trading_date,
+            "purge_candle_open": setup.purge_open,
             "purge_candle_time_ny": setup.purge_time_ny.isoformat(),
             "purge_candle_high": setup.purge_high,
             "purge_candle_low": setup.purge_low,
             "originating_session": setup.session_key,
             "entry_trigger_candle_ny": candle.t_ny.isoformat(),
-            "entry_trigger": "M5_CISD",
+            "entry_session_observed": m2.session_key_at(candle.t_ny),
+            "entry_trigger": "DISABLED_Q03_Q11",
             "cisd_timeframe": CISD_TIMEFRAME,
-            "cisd_candle_time_ny": setup.confirmation.t_ny.isoformat(),
-            "cisd_confirmed_at_ny": tu.utc_to_ny(
-                setup.confirmation.t_utc + timedelta(minutes=5)).isoformat(),
-            "entry_basis": "live_quote" if live_quote else "historical_m5_close",
-            "setup_status": TRADE_CONFIRMED,
+            "cisd_candle_time_ny": setup.confirmation.t_ny.isoformat() if setup.confirmation else None,
+            "cisd_confirmed_at_ny": (tu.utc_to_ny(
+                setup.confirmation.t_utc + timedelta(minutes=5)).isoformat() if setup.confirmation else None),
+            "gap_cleared_at_ny": (tu.utc_to_ny(setup.gap_cleared_at).isoformat()
+                                   if setup.gap_cleared_at else None),
+            "associated_open_cleared_at_ny": (tu.utc_to_ny(setup.associated_open_cleared_at).isoformat()
+                                               if setup.associated_open_cleared_at else None),
+            "entry_basis": "quote_observation" if live_quote else "closed_bar_observation",
+            "setup_status": setup.state,
         }, sort_keys=True)
 
     # ------------------------------------------------------------------ #
@@ -883,11 +1113,11 @@ class Model2Strategy:
         self._log(
             f"PURGE — {setup.level.label} @ {self._fmt(setup.level.price)} "
             f"({setup.level.side})\n"
-            f"  M15 purge candle: {tu.format_ny_stamp(setup.purge_time_ny)} NY  "
+            f"  M5 purge candle: {tu.format_ny_stamp(setup.purge_time_ny)} NY  "
             f"H {self._fmt(setup.purge_high)} / L {self._fmt(setup.purge_low)}\n"
             f"  Session: {window.label}\n"
-            f"  Expected: {setup.direction.upper()} after closed M5 CISD "
-            f"(M15-anchored SL {self._fmt(setup.sl_price)})")
+            f"  Original opening {self._fmt(setup.purge_open)}; "
+            "entry disabled (Q03/Q11), stop policy unresolved")
 
     def _log_entry_block(self, setup: _Setup, candle: Candle, entry: float,
                          sl: float, tp: float, target: Level, rr: float,
