@@ -17,8 +17,9 @@ from config import Settings, get_settings, model_enabled
 
 from . import model2_sessions as m2, time_utils as tu
 from .asset_manager import Asset
-from .bars import Candle
+from .bars import Candle, aggregate_candles
 from .signal_engine import APPROVED, MODEL_2, Signal, build_setup_id
+from .stream import BarsStream
 
 MODEL2_SIMPLE_VERSION = "2.0"
 PURGE_TIMEFRAME = "M15"
@@ -98,7 +99,8 @@ class SimplifiedModel2Strategy:
         self.quote_entries = quote_entries
         self.log = log
         self.trading_days = frozenset(range(5))
-        self.m1: list[Candle] = []
+        self.stream = BarsStream(server_offset_hours=server_offset_hours)
+        self.m1 = self.stream.m1
         self.setup: SimplifiedSetup | None = None
         self._consumed: dict[str, datetime] = {}
         self._emitted: set[str] = set()
@@ -119,7 +121,7 @@ class SimplifiedModel2Strategy:
             return []
         if candle.t_utc.second or candle.t_utc.microsecond:
             raise ValueError("Simplified Model 2 requires minute-aligned M1 candles")
-        self.m1.append(candle)
+        self.stream.add(candle)
 
         signals = self._on_closed_m1(candle)
         m15 = self._aggregate_closed(15)
@@ -442,10 +444,8 @@ class SimplifiedModel2Strategy:
                 row.t_utc != start.t_utc + timedelta(minutes=index)
                 for index, row in enumerate(rows)):
             return None
-        return Candle(
-            start.t_utc, start.t_ny, start.open,
-            max(v.high for v in rows), min(v.low for v in rows),
-            rows[-1].close, sum(v.volume for v in rows))
+        values = aggregate_candles(rows, minutes)
+        return values[-1] if values and values[-1].t_utc == start.t_utc else None
 
 
 def active_model2_strategy(*args, **kwargs) -> SimplifiedModel2Strategy:

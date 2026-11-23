@@ -1,0 +1,49 @@
+{
+  "version": "model2-simple-existing-xauusd-detection-v1",
+  "recorded_on": "2026-11-23",
+  "strategy": {
+    "version": "2.0",
+    "rules": [
+      "M15 strict purge of eligible session liquidity with direction-specific first-candle close",
+      "M5 directional CISD close beyond the M15 purge-candle opening",
+      "first directional M1 three-candle FVG after CISD; first later nearest-edge retracement entry",
+      "stop at the qualifying M15 purge-candle extreme",
+      "target at the nearest unconsumed opposing prior-three-trading-day session level by price"
+    ]
+  },
+  "dataset": {
+    "asset": "XAUUSD",
+    "bars_replayed_per_hypothesis": 5160,
+    "native_quotes_replayed_per_hypothesis": 2044479,
+    "source": "existing MetaQuotes-Demo raw package and provisional timestamp views",
+    "timestamp_authority": "PROVISIONAL_UNRESOLVED"
+  },
+  "hypotheses": {
+    "OFFSET_ADJUSTED_PROVISIONAL": {
+      "signals_detected": 0,
+      "buy_signals": 0,
+      "sell_signals": 0,
+      "performance_computed": false
+    },
+    "MT5_DOCUMENTED_UTC_RAW_EPOCH": {
+      "signals_detected": 1,
+      "buy_signals": 0,
+      "sell_signals": 1,
+      "native_entry_contact": true,
+      "signal": {
+        "setup_id": "0b95ef879711d13526a7f6646b84498adf844390",
+        "direction": "sell",
+        "entry": 4426.47,
+        "stop": 4443.56,
+        "target": 4327.38,
+        "planned_rr": 5.798127559976554,
+        "native_contact_at_view_utc": "2026-09-03T13:45:35.872000",
+        "new_york_time": "2026-09-03T09:45:35.872000",
+        "origin": "2026-09-03/m2_london/SESSION_HIGH",
+        "target_identity": "2026-09-02/m2_lunch/SESSION_LOW"
+      },
+      "performance_computed": false
+    }
+  },
+  "interpretation": "The signal population changes with the unresolved timestamp hypothesis. These are causal signal-detection and native quote-contact results only, not profitability evidence. No timestamp winner, fill outcome, transaction costs or performance metrics are asserted."
+}

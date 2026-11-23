@@ -11,8 +11,8 @@ from scanner import AssetScanner
 from trading.executor import Executor
 from trading.model2_scanner import Model2Scanner
 from trading import time_utils as tu
-from test_model2 import ASSET, _repo, _settings, history, confirmation
-from test_model2_lifecycle import live_ready, quote, enter_quote
+from test_model2 import ASSET, _repo, _settings
+from test_model2_lifecycle import quote, example_signal
 from test_executor import _signal, _SendingExecutor
 from test_web import _sign_in
 
@@ -37,12 +37,22 @@ def test_dashboard_master_controls_existing_scanners_of_both_models(monkeypatch)
     scanners = [_default_scanner_factory(ASSET, settings, repo, lambda: 1000),
                 _default_model2_scanner_factory(ASSET, settings, repo, lambda: 1000)]
     assert all(sc.executor.settings is jobs.settings for sc in scanners)
-    signals = [_signal(), enter_quote(live_ready(), q)[0]]
+    signals = [_signal(), example_signal()]
     for i, enabled in enumerate([False, True, False]):
         response = client.post("/api/auto-trading", json={"enabled": enabled})
         assert response.status_code == 200 and response.json["auto_trading"] is enabled
         for sc, signal in zip(scanners, signals):
             fresh = replace(signal, setup_id=f"{signal.model}-{i}")
+            if signal.model == "MODEL_2":
+                # Active Model 2 forward testing uses the shared persistence and
+                # reporting pipeline, but its paper executor cannot reach MT5.
+                assert sc._on_signal(fresh) is True
+                trade = repo.recent_trades()[0]
+                assert trade.status == "SKIPPED"
+                assert trade.reason == "model2_paper_forward_test_no_broker_order"
+                result = sc.executor.execute(fresh, symbol="TEST", equity=1000)
+                assert result.reason == "model2_paper_forward_test_no_broker_order"
+                continue
             assert sc._on_signal(fresh)
             trade = repo.recent_trades()[0]
             assert trade.status == ("SENT" if enabled else "SKIPPED")
@@ -52,7 +62,7 @@ def test_dashboard_master_controls_existing_scanners_of_both_models(monkeypatch)
         assert status["model_enablement"] == {"MODEL_1": True, "MODEL_2": True}
         body = client.get("/console").get_data(as_text=True)
         assert ("AUTO-TRADING ENABLED" if enabled else "AUTO-TRADING OFF") in body
-    assert [model for model, _ in calls] == ["MODEL_1", "MODEL_2"]
+    assert [model for model, _ in calls] == ["MODEL_1"]  # M1 unchanged; M2 held
     assert all(lots > 0 for _, lots in calls)
     assert settings.auto_trading is False  # no .env baseline mutation
     assert client.post("/api/auto-trading", json={}).json["auto_trading"] is False

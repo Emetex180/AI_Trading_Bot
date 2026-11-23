@@ -1,0 +1,123 @@
+{
+  "version": "model2-simple-preliminary-performance-v1",
+  "recorded_on": "2026-11-23",
+  "authority": "PRELIMINARY_RESEARCH_ONLY",
+  "strategy_version": "2.0",
+  "dataset": {
+    "asset": "XAUUSD",
+    "bars_per_hypothesis": 5160,
+    "native_quotes_per_hypothesis": 2044479,
+    "interval_requested": "2026-09-01 through 2026-09-05",
+    "source": "existing MetaQuotes-Demo package"
+  },
+  "execution_assumptions": {
+    "entry": "Limit fill at the exact M1 FVG near edge on the first native quote-side contact.",
+    "buy_entry_trigger": "ask <= entry",
+    "sell_entry_trigger": "bid >= entry",
+    "buy_exit_trigger": "bid reaches SL or TP",
+    "sell_exit_trigger": "ask reaches SL or TP",
+    "fill_price": "Exact entry, SL or TP boundary; no price improvement or gap-through slippage.",
+    "commission": "Not included; unknown is not treated as a verified zero-cost broker fact.",
+    "funding": "Not included.",
+    "cash_return": "Not computed because dated contract value, account size and costs are not admitted.",
+    "same_quote_ordering": "Native timestamp plus preserved dataset sequence. Terminal evaluation begins strictly after entry quote identity."
+  },
+  "hypotheses": {
+    "OFFSET_ADJUSTED_PROVISIONAL": {
+      "trades_total": 0,
+      "closed_trades": 0,
+      "buy_trades": 0,
+      "sell_trades": 0,
+      "wins": 0,
+      "losses": 0,
+      "breakeven": 0,
+      "win_rate": null,
+      "loss_rate": null,
+      "profit_factor": null,
+      "total_r": null,
+      "expectancy_r": null,
+      "maximum_realized_drawdown_r": null,
+      "average_planned_rr": null,
+      "open_unresolved": 0,
+      "monthly": {
+        "2026-09": {
+          "closed_trades": 0,
+          "total_r": null,
+          "win_rate": null
+        }
+      },
+      "trades": [],
+      "interpretation": "No eligible signal was detected under this timestamp hypothesis. Null metrics are not zero performance."
+    },
+    "MT5_DOCUMENTED_UTC_RAW_EPOCH": {
+      "trades_total": 1,
+      "closed_trades": 1,
+      "buy_trades": 0,
+      "sell_trades": 1,
+      "wins": 0,
+      "losses": 1,
+      "breakeven": 0,
+      "win_rate": 0.0,
+      "loss_rate": 1.0,
+      "profit_factor": 0.0,
+      "total_r": -1.0,
+      "expectancy_r": -1.0,
+      "maximum_realized_drawdown_r": 1.0,
+      "average_planned_rr": 5.798127559976554,
+      "open_unresolved": 0,
+      "monthly": {
+        "2026-09": {
+          "closed_trades": 1,
+          "wins": 0,
+          "losses": 1,
+          "total_r": -1.0,
+          "win_rate": 0.0
+        }
+      },
+      "by_direction": {
+        "buy": {
+          "trades": 0,
+          "wins": 0,
+          "losses": 0,
+          "win_rate": null,
+          "total_r": null
+        },
+        "sell": {
+          "trades": 1,
+          "wins": 0,
+          "losses": 1,
+          "win_rate": 0.0,
+          "total_r": -1.0
+        }
+      },
+      "trades": [
+        {
+          "setup_id": "0b95ef879711d13526a7f6646b84498adf844390",
+          "direction": "sell",
+          "entry": 4426.47,
+          "stop": 4443.56,
+          "target": 4327.38,
+          "planned_rr": 5.798127559976554,
+          "entry_at_view_utc": "2026-09-03T13:45:35.872000",
+          "entry_sequence": 1329379,
+          "exit_at_view_utc": "2026-09-03T14:57:51.527000",
+          "exit_sequence": 1348958,
+          "outcome": "LOSS",
+          "exit_reason": "SL",
+          "exit_price": 4443.56,
+          "realized_r": -1.0,
+          "holding_seconds": 4335.655
+        }
+      ]
+    }
+  },
+  "cross_hypothesis_rule": "Results are separate sensitivity paths and must never be pooled, averaged or used to select the timestamp mapping by performance.",
+  "limitations": [
+    "Historical timestamp authority is unresolved and changes the detected trade population from zero to one.",
+    "The four-day package lacks a fully observed preceding-three-trading-day inventory at its left boundary.",
+    "Observed feed gaps are not classified by a dated broker calendar.",
+    "Entry-on-contact and exact-boundary fills are declared research assumptions, not venue fill evidence.",
+    "Commission, funding, cash valuation and percentage return are unavailable.",
+    "One closed trade is not a statistically useful profitability sample."
+  ]
+}

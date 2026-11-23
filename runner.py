@@ -157,10 +157,10 @@ def _default_model2_scanner_factory(asset, settings: Settings, repo: Repository,
     Built lazily like every other factory here, so importing this module never
     pulls in a strategy. Only reached when ``MODEL_2_ENABLED`` is on.
     """
-    from trading.model2_scanner import Model2Scanner
+    from trading.model2_paper import Model2PaperScanner
 
-    return Model2Scanner(asset, settings=settings, repo=repo,
-                         equity_provider=equity_provider, live_quotes=True)
+    return Model2PaperScanner(asset, settings=settings, repo=repo,
+                              equity_provider=equity_provider, live_quotes=True)
 
 
 def _default_backtest_factory(asset, max_hold_m1: int):
