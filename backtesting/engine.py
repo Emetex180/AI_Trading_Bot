@@ -490,7 +490,8 @@ class BacktestRunner:
             # opening at that timestamp is already AFTER entry, and must not be
             # skipped; the final confirmation can also be the tape's last bar.
             from trading.model2 import model_meta
-            if model_meta(sig).get("entry_basis") == "historical_m5_close":
+            entry_basis = model_meta(sig).get("entry_basis")
+            if entry_basis in {"historical_m5_close", "closed_M1_OHLC_contact"}:
                 following = candles[bisect_left(times, sig.entry_time_utc):]
             else:
                 if sig_idx is None:
