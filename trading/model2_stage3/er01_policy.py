@@ -1,6 +1,9 @@
-"""Final typed ER01 restricted-profile policy and annotated inputs.
+"""Historical pre-v1 ER01 restricted-profile policy and annotated inputs.
 
-This module encodes only the approved long-only ER01 profile.  It has no settings,
+This module preserves the approved 2026-11-15 long-only ER01 profile for its
+existing tests and historical records; it is not the frozen Model 2 v1.0 policy
+identity.  The v1.0 BUY/SELL adapter lives in :mod:`model2_v1_policy`.
+It has no settings,
 broker, scanner, database or execution imports and no route-release switch.  The
 policy is immutable and fingerprinted; annotations must be outcome-blind, causal,
 versioned and asset-specific.

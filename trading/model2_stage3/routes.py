@@ -1,14 +1,15 @@
 """Complete evidence-bounded Model 2 route contracts.
 
-ER01, ER02 and ER03 are distinct and direction-neutral here.  The module
-implements every route fact established by the reconstruction while keeping
-unresolved D-boundaries as active PolicyPorts.  An assessment or arithmetic
-plan is never a production Signal, order submission, fill, or route release.
+ER01, ER02 and ER03 are distinct and direction-neutral here.  The generic path
+keeps unresolved D-boundaries as active PolicyPorts; the frozen v1.0 adapter
+binds only approved strategy decisions and leaves evidence/release holds active.
+An assessment or arithmetic plan is never a production Signal, order submission,
+fill, or route release.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Mapping
 
@@ -40,7 +41,7 @@ def _directional_gap_direction(direction: str) -> str:
 
 @dataclass(frozen=True)
 class RouteLocationEvidence:
-    """Explicit selected route location; selection itself remains a D06/D10 port."""
+    """Explicit selected route location; v1 fields remain caller-supplied evidence."""
     identity: str
     role: str
     direction: str
@@ -49,6 +50,17 @@ class RouteLocationEvidence:
     known_at_utc: datetime
     source: str
     timeframe: str = "M5"
+    generating_candle_open_times_utc: tuple[datetime, ...] = ()
+    formed_at_utc: datetime | None = None
+    valid_until_utc: datetime | None = None
+    exact_entry_reference: Decimal | None = None
+    associated_d_identity: str | None = None
+    associated_d_price: Decimal | None = None
+    far_g_identity: str | None = None
+    far_g_price: Decimal | None = None
+    provenance: str | None = None
+    annotation_version: str | None = None
+    outcome_blind: bool | None = None
 
     def __post_init__(self):
         identity(self.identity); identity(self.source); utc(self.known_at_utc)
@@ -64,9 +76,52 @@ class RouteLocationEvidence:
             raise ValueError("Selected gap needs ordered M5 bounds")
         object.__setattr__(self, "lower", lower)
         object.__setattr__(self, "upper", upper)
+        times = tuple(self.generating_candle_open_times_utc)
+        for value in times:
+            utc(value)
+        if any(left >= right for left, right in zip(times, times[1:])):
+            raise ValueError("Generating candle times must strictly increase")
+        v1_supplied = bool(times) or any(getattr(self, name) is not None for name in (
+            "formed_at_utc", "valid_until_utc", "exact_entry_reference",
+            "associated_d_identity", "associated_d_price", "far_g_identity",
+            "far_g_price", "provenance", "annotation_version", "outcome_blind",
+        ))
+        if v1_supplied and self.role != "ORIGINAL_P" and (
+                len(times) != 3 or any(right - left != timedelta(minutes=5)
+                                       for left, right in zip(times, times[1:]))):
+            raise ValueError("Frozen M5 route annotation requires an exact three-candle tuple")
+        object.__setattr__(self, "generating_candle_open_times_utc", times)
+        for name in ("formed_at_utc", "valid_until_utc"):
+            value = getattr(self, name)
+            if value is not None:
+                utc(value)
+        if self.formed_at_utc is not None and self.formed_at_utc > self.known_at_utc:
+            raise ValueError("Route location cannot be known before formation")
+        if self.valid_until_utc is not None and self.valid_until_utc <= self.known_at_utc:
+            raise ValueError("Route location validity interval is empty")
+        for name in ("exact_entry_reference", "associated_d_price", "far_g_price"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, number(value, positive=True))
+        for name in ("associated_d_identity", "far_g_identity", "provenance",
+                     "annotation_version"):
+            value = getattr(self, name)
+            if value is not None:
+                identity(value)
+        if v1_supplied and self.role != "ORIGINAL_P":
+            if self.formed_at_utc != times[-1] or \
+                    self.known_at_utc < self.formed_at_utc + timedelta(minutes=5):
+                raise ValueError("Route location cannot be known before its M5 tuple closes")
+            if self.exact_entry_reference is not None and not (
+                    lower <= self.exact_entry_reference <= upper):
+                raise ValueError("Exact entry reference must lie inside the selected location")
+            if self.far_g_price is not None and self.far_g_price not in (lower, upper):
+                raise ValueError("Selected far G must be a location boundary")
+        if self.outcome_blind is not None and type(self.outcome_blind) is not bool:
+            raise ValueError("Outcome-blind marker must be boolean")
 
     def intersects(self, quote: Quote) -> bool:
-        """Observation only: the executable quote side/price remains D10."""
+        """Legacy observation only; frozen v1 uses exact side-specific contact."""
         return quote.ask >= self.lower and quote.bid <= self.upper
 
 
@@ -80,6 +135,12 @@ class RouteContextEvidence:
     range_high: Decimal
     destination_prices: tuple[tuple[str, Decimal], ...]
     source: str
+    identity: str | None = None
+    direction: str | None = None
+    declared_eq: Decimal | None = None
+    provenance: str | None = None
+    annotation_version: str | None = None
+    outcome_blind: bool | None = None
 
     def __post_init__(self):
         identity(self.asset); identity(self.source)
@@ -96,6 +157,19 @@ class RouteContextEvidence:
         object.__setattr__(self, "range_low", low)
         object.__setattr__(self, "range_high", high)
         object.__setattr__(self, "destination_prices", destinations)
+        for name in ("identity", "provenance", "annotation_version"):
+            value = getattr(self, name)
+            if value is not None:
+                identity(value)
+        if self.direction is not None and self.direction not in {"buy", "sell"}:
+            raise ValueError("Context direction must be buy or sell")
+        if self.declared_eq is not None:
+            declared = number(self.declared_eq, positive=True)
+            if declared != (low + high) / Decimal("2"):
+                raise ValueError("Declared governing-range EQ is inconsistent")
+            object.__setattr__(self, "declared_eq", declared)
+        if self.outcome_blind is not None and type(self.outcome_blind) is not bool:
+            raise ValueError("Outcome-blind marker must be boolean")
 
     @property
     def eq(self) -> Decimal:
@@ -271,6 +345,12 @@ class RouteAssessment:
     holds: tuple[str, ...]
     entry_reference: Decimal | None
     structural_extreme: Decimal | None
+    policy_id: str | None = None
+    policy_fingerprint: str | None = None
+    entry_window_end_utc: datetime | None = None
+    target_ids: tuple[str, ...] = ()
+    target_price: Decimal | None = None
+    narrative_id: str | None = None
 
     def __post_init__(self):
         utc(self.at_utc)
@@ -278,6 +358,12 @@ class RouteAssessment:
         object.__setattr__(self, "input_blockers", tuple(self.input_blockers))
         object.__setattr__(self, "policy_blockers", tuple(self.policy_blockers))
         object.__setattr__(self, "holds", tuple(self.holds))
+        object.__setattr__(self, "target_ids", tuple(self.target_ids))
+        if self.entry_window_end_utc is not None:
+            utc(self.entry_window_end_utc)
+        for value in (self.policy_id, self.policy_fingerprint, self.narrative_id):
+            if value is not None:
+                identity(value)
 
     @property
     def observation_complete(self) -> bool:
@@ -314,6 +400,13 @@ class RouteAssessment:
                                 else str(self.entry_reference)),
             "structural_extreme": (None if self.structural_extreme is None
                                    else str(self.structural_extreme)),
+            "policy_id": self.policy_id,
+            "policy_fingerprint": self.policy_fingerprint,
+            "entry_window_end_utc": (None if self.entry_window_end_utc is None
+                                     else self.entry_window_end_utc.isoformat()),
+            "target_ids": list(self.target_ids),
+            "target_price": None if self.target_price is None else str(self.target_price),
+            "narrative_id": self.narrative_id,
             "observation_complete": self.observation_complete,
             "policy_complete": self.policy_complete, "eligible": self.eligible,
             "executable": False, "signals": [],
@@ -324,9 +417,13 @@ class Model2RouteEvaluator:
     """Shared evaluator shell; subclasses retain distinct route rules."""
     route_id = ""
 
-    def __init__(self, policies: PolicyPorts | None = None):
-        self.policies = policies if policies is not None else PolicyPorts(
-            research_id=self.route_id)
+    def __init__(self, policies: PolicyPorts | None = None, *, v1_adapter=None):
+        if policies is not None and v1_adapter is not None:
+            raise ValueError("Use either generic policy ports or the frozen v1 adapter")
+        self.v1_adapter = v1_adapter
+        self.policies = (v1_adapter.policy_ports(self.route_id) if v1_adapter is not None
+                         else policies if policies is not None else PolicyPorts(
+                             research_id=self.route_id))
         if not isinstance(self.policies, PolicyPorts) or \
                 self.policies.research_id != self.route_id:
             raise ValueError(f"Expected explicit {self.route_id} policy ports")
@@ -368,14 +465,20 @@ class Model2RouteEvaluator:
         elif not context.available(candidate.asset, quote.at_utc):
             input_blockers.append("causal_context_unavailable_or_stale")
         else:
-            reference = self._context_reference(candidate)
-            correct_half = (reference < context.eq if candidate.direction == "buy"
-                            else reference > context.eq)
+            reference = (self.v1_adapter.exact_entry_reference(candidate)
+                         if self.v1_adapter is not None
+                         else self._context_reference(candidate))
+            if reference is None:
+                correct_half = False
+                input_blockers.append("exact_annotated_entry_missing")
+            else:
+                correct_half = (reference < context.eq if candidate.direction == "buy"
+                                else reference > context.eq)
             facts.append(("buy_discount_or_sell_premium", correct_half))
             if not correct_half:
                 input_blockers.append("location_not_in_directional_range_half")
             destinations = dict(context.destination_prices)
-            has_destination = any(
+            has_destination = reference is not None and any(
                 price > reference if candidate.direction == "buy" else price < reference
                 for price in destinations.values())
             facts.append(("opposing_destination_available", has_destination))
@@ -392,14 +495,26 @@ class Model2RouteEvaluator:
             input_blockers.append("missing_or_invalid_opposing_M5_gap")
 
         self._route_checks(candidate, quote, facts, input_blockers)
-        policy = self.policies.blockers(candidate, quote)
-        return self._result(candidate, quote, window, tuple(facts),
-                            tuple(dict.fromkeys(input_blockers)), policy,
-                            self._entry_reference(candidate),
-                            candidate.structural_extreme)
+        frozen = None
+        if self.v1_adapter is not None:
+            frozen = self.v1_adapter.assess(candidate, quote, context)
+            facts.extend(frozen.facts)
+        policy = list(self.policies.blockers(candidate, quote))
+        if frozen is not None:
+            policy.extend(
+                f"rejected:{key}:{','.join(reasons)}"
+                for key, reasons in frozen.blockers_by_port if reasons)
+        return self._result(
+            candidate, quote, window, tuple(facts),
+            tuple(dict.fromkeys(input_blockers)), tuple(dict.fromkeys(policy)),
+            (frozen.entry_reference if frozen is not None
+             else self._entry_reference(candidate)),
+            (frozen.structural_anchor if frozen is not None
+             else candidate.structural_extreme),
+            frozen=frozen)
 
     def _result(self, candidate, quote, window, facts, input_blockers,
-                policy_blockers, entry, extreme):
+                policy_blockers, entry, extreme, *, frozen=None):
         holds = tuple(dict.fromkeys((
             *execution_blockers(), f"route_contract_non_executable:{self.route_id}",
             "complete_model2_production_release_not_granted",
@@ -408,7 +523,15 @@ class Model2RouteEvaluator:
             self.route_id, None if candidate is None else candidate.observation_id,
             None if candidate is None else candidate.direction, quote.at_utc,
             window, tuple(facts), tuple(input_blockers), tuple(policy_blockers),
-            holds, entry, extreme)
+            holds, entry, extreme,
+            policy_id=(None if self.v1_adapter is None
+                       else self.v1_adapter.policy.policy_id),
+            policy_fingerprint=(None if self.v1_adapter is None
+                                else self.v1_adapter.policy.fingerprint),
+            entry_window_end_utc=(None if frozen is None else frozen.window_end_utc),
+            target_ids=(() if frozen is None else frozen.target_ids),
+            target_price=(None if frozen is None else frozen.target_price),
+            narrative_id=(None if frozen is None else frozen.narrative_id))
 
     def _context_reference(self, candidate: Model2RouteCandidate) -> Decimal:
         if candidate.location is None:
@@ -441,7 +564,9 @@ class ER01CompleteEvaluator(Model2RouteEvaluator):
         if not location_ok:
             blockers.append("immutable_original_P_missing_or_rebased")
             return
-        returned = candidate.location.intersects(quote)
+        returned = (self.v1_adapter.contacted(candidate, quote)
+                    if self.v1_adapter is not None
+                    else candidate.location.intersects(quote))
         facts.extend((("bid_at_or_below_P", quote.bid <= candidate.original_p),
                       ("ask_at_or_above_P", quote.ask >= candidate.original_p),
                       ("quote_interval_contains_P", returned)))
@@ -465,7 +590,10 @@ class ER02CompleteEvaluator(Model2RouteEvaluator):
         facts.append(("selected_gap_known_after_P_CISD", direction_ok))
         if not direction_ok:
             blockers.append("directional_FVG_precedes_P_CISD")
-        returned = quote.at_utc > location.known_at_utc and location.intersects(quote)
+        returned = (self.v1_adapter.contacted(candidate, quote)
+                    if self.v1_adapter is not None
+                    else quote.at_utc > location.known_at_utc and location.intersects(quote))
+        returned = returned and quote.at_utc > location.known_at_utc
         facts.append(("subsequent_directional_FVG_retracement", returned))
         if not returned:
             blockers.append("no_causal_directional_FVG_retracement")
@@ -483,14 +611,19 @@ class ER03CompleteEvaluator(Model2RouteEvaluator):
             return
         close = candidate.g_validation_close
         clearance = candidate.g_cleared_at_utc
+        far_g = (location.far_g_price if self.v1_adapter is not None
+                 and location.far_g_price is not None else
+                 location.upper if candidate.direction == "buy" else location.lower)
         far_g_valid = close is not None and clearance is not None and (
-            close > location.upper if candidate.direction == "buy"
-            else close < location.lower)
+            close > far_g if candidate.direction == "buy"
+            else close < far_g)
         facts.append(("completed_close_beyond_selected_far_G", far_g_valid))
         if not far_g_valid:
             blockers.append("far_G_completed_close_not_validated")
         returned = clearance is not None and quote.at_utc > clearance and \
-            quote.at_utc > location.known_at_utc and location.intersects(quote)
+            quote.at_utc > location.known_at_utc and (
+                self.v1_adapter.contacted(candidate, quote)
+                if self.v1_adapter is not None else location.intersects(quote))
         facts.append(("later_inversion_area_retracement", returned))
         if not returned:
             blockers.append("no_causal_post_G_inversion_retracement")
@@ -510,6 +643,12 @@ class SuppliedRoutePlanInputs:
     trigger_side: str
     expires_at_utc: datetime
     source: str
+    account_equity: Decimal | None = None
+    structural_anchor: Decimal | None = None
+    stop_allowance_ticks: Decimal | None = None
+    target_reference: str | None = None
+    margin_per_quantity: Decimal | None = None
+    available_margin: Decimal | None = None
 
     def __post_init__(self):
         utc(self.known_at_utc); utc(self.expires_at_utc); identity(self.source)
@@ -519,6 +658,15 @@ class SuppliedRoutePlanInputs:
             object.__setattr__(self, name, number(getattr(self, name), positive=True))
         for name in ("fixed_cost", "cost_per_quantity"):
             object.__setattr__(self, name, number(getattr(self, name), nonnegative=True))
+        for name in ("account_equity", "structural_anchor", "stop_allowance_ticks",
+                     "margin_per_quantity", "available_margin"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, number(value, positive=True))
+        if self.target_reference is not None:
+            identity(self.target_reference)
+        if self.stop_allowance_ticks is not None and self.stop_allowance_ticks % 1:
+            raise ValueError("Stop allowance must be an integral tick count")
         if self.order_type not in {"LIMIT", "MARKET"} or self.trigger_side not in {"bid", "ask"}:
             raise ValueError("Explicit order and trigger side required")
 
@@ -574,6 +722,55 @@ class CompleteRoutePlanner:
             return HeldRoutePlan(
                 assessment, None,
                 tuple(dict.fromkeys(blockers + ["future_route_plan_inputs"])))
+        if assessment.policy_id is not None:
+            frozen_blockers = []
+            required = {
+                "account_equity": inputs.account_equity,
+                "structural_anchor": inputs.structural_anchor,
+                "stop_allowance_ticks": inputs.stop_allowance_ticks,
+                "target_reference": inputs.target_reference,
+                "margin_per_quantity": inputs.margin_per_quantity,
+                "available_margin": inputs.available_margin,
+            }
+            frozen_blockers.extend(
+                f"missing_verified_plan_fact:{key}" for key, value in required.items()
+                if value is None)
+            if not assessment.eligible:
+                frozen_blockers.append("frozen_policy_assessment_incomplete")
+            if assessment.entry_reference is None or inputs.entry_price != assessment.entry_reference:
+                frozen_blockers.append("entry_price_not_frozen_annotated_reference")
+            if inputs.order_type != "LIMIT":
+                frozen_blockers.append("frozen_order_type_must_be_LIMIT")
+            expected_side = "ask" if assessment.direction == "buy" else "bid"
+            if inputs.trigger_side != expected_side:
+                frozen_blockers.append("trigger_side_does_not_match_direction")
+            if assessment.entry_window_end_utc is None or \
+                    inputs.expires_at_utc != assessment.entry_window_end_utc:
+                frozen_blockers.append("expiry_not_initial_entry_window_end")
+            if assessment.narrative_id is None or narrative_id != assessment.narrative_id:
+                frozen_blockers.append("narrative_id_does_not_match_route_owner")
+            if assessment.structural_extreme is None or \
+                    inputs.structural_anchor != assessment.structural_extreme:
+                frozen_blockers.append("structural_anchor_not_frozen_selection")
+            if inputs.stop_allowance_ticks is not None and \
+                    assessment.structural_extreme is not None:
+                allowance = inputs.stop_allowance_ticks * self.contract.tick_size
+                expected_stop = (assessment.structural_extreme - allowance
+                                 if assessment.direction == "buy" else
+                                 assessment.structural_extreme + allowance)
+                if inputs.stop_price != expected_stop:
+                    frozen_blockers.append("stop_not_frozen_anchor_plus_verified_allowance")
+            if assessment.target_price is None or inputs.target_price != assessment.target_price:
+                frozen_blockers.append("target_price_not_frozen_nearest_destination")
+            if inputs.target_reference not in assessment.target_ids:
+                frozen_blockers.append("target_identity_not_frozen_destination")
+            if inputs.account_equity is not None and \
+                    inputs.allocation != inputs.account_equity * Decimal("0.01"):
+                frozen_blockers.append("allocation_not_one_percent_of_activation_equity")
+            if frozen_blockers:
+                return HeldRoutePlan(
+                    assessment, None,
+                    tuple(dict.fromkeys(blockers + frozen_blockers)))
         try:
             entry = self.contract.price(inputs.entry_price)
             stop = self.contract.price(inputs.stop_price)
@@ -590,10 +787,16 @@ class CompleteRoutePlanner:
             return HeldRoutePlan(
                 assessment, None,
                 tuple(dict.fromkeys(blockers + ["size_below_minimum_or_over_budget"])))
+        if assessment.policy_id is not None and (
+                inputs.margin_per_quantity is None or inputs.available_margin is None or
+                sizing.quantity * inputs.margin_per_quantity > inputs.available_margin):
+            return HeldRoutePlan(
+                assessment, None,
+                tuple(dict.fromkeys(blockers + ["insufficient_or_missing_verified_margin"])))
         execution = ExecutionTerms(
             entry, inputs.order_type, inputs.trigger_side, inputs.expires_at_utc,
-            f"{assessment.route_id}:explicit-lifetime",
-            f"{assessment.route_id}:explicit-target")
+            f"{assessment.route_id}:initial-eligible-entry-window",
+            inputs.target_reference or f"{assessment.route_id}:explicit-target")
         plan = SimulationOrderPlan(
             self.contract.asset, narrative_id, order_id, assessment.at_utc,
             inputs.source, sizing.quantity, entry, stop, target,
