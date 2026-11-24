@@ -157,10 +157,19 @@ def _default_model2_scanner_factory(asset, settings: Settings, repo: Repository,
     Built lazily like every other factory here, so importing this module never
     pulls in a strategy. Only reached when ``MODEL_2_ENABLED`` is on.
     """
-    from trading.model2_paper import Model2PaperScanner
+    from trading.model2_live import Model2LiveScanner
 
-    return Model2PaperScanner(asset, settings=settings, repo=repo,
-                              equity_provider=equity_provider, live_quotes=True)
+    return Model2LiveScanner(asset, settings=settings, repo=repo,
+                             equity_provider=equity_provider, live_quotes=True)
+
+
+def _default_model3_scanner_factory(asset, settings: Settings, repo: Repository,
+                                    equity_provider):
+    """A live-capable Model 3 scanner sharing the existing MT5 session."""
+    from trading.model3_live import Model3LiveScanner
+
+    return Model3LiveScanner(asset, settings=settings, repo=repo,
+                             equity_provider=equity_provider)
 
 
 def _default_backtest_factory(asset, max_hold_m1: int):
@@ -337,6 +346,7 @@ class JobManager:
                  market_factory: Callable | None = None,
                  scanner_factory: Callable | None = None,
                  model2_scanner_factory: Callable | None = None,
+                 model3_scanner_factory: Callable | None = None,
                  backtest_factory: Callable | None = None,
                  manager_factory: Callable | None = None,
                  repo_factory: Callable | None = None):
@@ -354,6 +364,11 @@ class JobManager:
         #: injects this one too.
         self._model2_scanner_factory = (model2_scanner_factory
                                         or _default_model2_scanner_factory)
+        #: Model 3 is injected independently and built only when explicitly
+        #: enabled. Its scanner and executor share this runner's existing candles
+        #: and terminal session; neither creates another MT5 connection.
+        self._model3_scanner_factory = (model3_scanner_factory
+                                        or _default_model3_scanner_factory)
         self._backtest_factory = backtest_factory or _default_backtest_factory
         self._manager_factory = manager_factory or (lambda cfg: _asset_manager(cfg))
         self._repo_factory = repo_factory or (lambda: Repository(settings=self.settings))
@@ -944,6 +959,9 @@ class JobManager:
                 model2_enabled = bool(getattr(self.settings, "model_2_enabled",
                                               False))
                 model2_scanners: dict[str, Any] = {}
+                model3_enabled = bool(getattr(self.settings, "model_3_enabled",
+                                              False))
+                model3_scanners: dict[str, Any] = {}
                 for asset in assets:
                     if self._stop_event.is_set():
                         break
@@ -971,31 +989,52 @@ class JobManager:
                     self._emit(f"[scan] {resolved.name} ({resolved.broker_symbol}) "
                                f"warmed with {len(warm)} M1 candles.")
 
-                    if not model2_enabled:
-                        continue
-                    # The same warm-up candles, replayed through Model 2's own
-                    # engine: the two models keep separate streams and separate
-                    # state machines, so neither can see the other's history.
-                    try:
-                        m2 = self._model2_scanner_factory(resolved, self.settings,
-                                                          repo, equity)
-                        self._attach_console(m2)
-                        m2.warm(warm)
-                    except Exception as exc:
-                        # A Model 2 failure must never take Model 1 down with it.
-                        # The model is dropped for this session and the reason is
-                        # recorded; Model 1 carries on scanning.
-                        self._log(repo, "ERROR", "scanner",
-                                  f"{resolved.name}: Model 2 not started — "
-                                  f"{type(exc).__name__}: {exc}")
-                        self._emit(f"[scan] {resolved.name}: Model 2 could not "
-                                   f"start — {exc}")
-                        continue
-                    model2_scanners[resolved.name] = m2
-                    self._log(repo, "INFO", "scanner",
-                              f"{resolved.name} warmed for Model 2 ({len(warm)} M1)")
-                    self._emit(f"[scan] {resolved.name} Model 2 warmed with "
-                               f"{len(warm)} M1 candles.")
+                    if model2_enabled:
+                        # The same warm-up candles, replayed through Model 2's own
+                        # engine: the models keep separate streams and separate
+                        # state machines, so neither can see the other's history.
+                        try:
+                            m2 = self._model2_scanner_factory(resolved, self.settings,
+                                                              repo, equity)
+                            self._attach_console(m2)
+                            m2.warm(warm)
+                        except Exception as exc:
+                            # A Model 2 failure must never take another model down.
+                            # The model is dropped for this session and the reason is
+                            # recorded; every other enabled scanner carries on.
+                            self._log(repo, "ERROR", "scanner",
+                                      f"{resolved.name}: Model 2 not started — "
+                                      f"{type(exc).__name__}: {exc}")
+                            self._emit(f"[scan] {resolved.name}: Model 2 could not "
+                                       f"start — {exc}")
+                        else:
+                            model2_scanners[resolved.name] = m2
+                            self._log(repo, "INFO", "scanner",
+                                      f"{resolved.name} warmed for Model 2 ({len(warm)} M1)")
+                            self._emit(f"[scan] {resolved.name} Model 2 warmed with "
+                                       f"{len(warm)} M1 candles.")
+
+                    if model3_enabled:
+                        # Model 3 sees the exact same warm-up series through its
+                        # own engine. No second MT5 client or market-data fetch is
+                        # created.
+                        try:
+                            m3 = self._model3_scanner_factory(resolved, self.settings,
+                                                              repo, equity)
+                            self._attach_console(m3)
+                            m3.warm(warm)
+                        except Exception as exc:
+                            self._log(repo, "ERROR", "scanner",
+                                      f"{resolved.name}: Model 3 not started — "
+                                      f"{type(exc).__name__}: {exc}")
+                            self._emit(f"[scan] {resolved.name}: Model 3 could not "
+                                       f"start — {exc}")
+                        else:
+                            model3_scanners[resolved.name] = m3
+                            self._log(repo, "INFO", "scanner",
+                                      f"{resolved.name} warmed for Model 3 ({len(warm)} M1)")
+                            self._emit(f"[scan] {resolved.name} Model 3 warmed with "
+                                       f"{len(warm)} M1 candles.")
 
                 with self._state_lock:
                     self._live.assets = list(scanners)
@@ -1120,12 +1159,12 @@ class JobManager:
                         candles = market.poll_closed_candles(sc.symbol,
                                                              lookback=lookback)
                         handled = sc.feed_new(candles)
-                        # Model 2 is fed the *same* poll, not its own: one market
-                        # read per asset per poll, and both engines see exactly
-                        # the same closed candles, so a disagreement between them
-                        # can only ever come from their rules and never from
-                        # their data.
+                        # Model 2 and Model 3 are fed the *same* poll, not their
+                        # own: one market read per asset per poll, and every engine
+                        # sees exactly the same closed candles, so a disagreement
+                        # can only ever come from their rules and never their data.
                         m2 = model2_scanners.get(name)
+                        m3 = model3_scanners.get(name)
                         # The live quote, read in the terminal session this
                         # worker already owns — never a second connection. Kept
                         # beside the candle poll because both describe the same
@@ -1144,10 +1183,19 @@ class JobManager:
                                     handled += m2.feed_quote(quote)
                             except Exception as exc:
                                 # Fail this model closed (including persistence
-                                # failures), without stopping Model 1's scanner.
+                                # failures), without stopping the other scanners.
                                 model2_scanners.pop(name, None)
                                 self._log(repo, "ERROR", "scanner",
                                           f"{name}: Model 2 stopped — {type(exc).__name__}: {exc}")
+                        if m3 is not None:
+                            try:
+                                handled += m3.feed_new(candles)
+                            except Exception as exc:
+                                # Model 3 is independent: a failure drops only its
+                                # scanner for this symbol, never Model 1 or Model 2.
+                                model3_scanners.pop(name, None)
+                                self._log(repo, "ERROR", "scanner",
+                                          f"{name}: Model 3 stopped — {type(exc).__name__}: {exc}")
                         last = sc.last_candle_time_utc()
                         with self._state_lock:
                             self._live.last_candle_utc = last
@@ -1171,6 +1219,9 @@ class JobManager:
                         self._live.setups.update({
                             f"{name} @ Model 2": self._setup_states(sc)
                             for name, sc in model2_scanners.items()})
+                        self._live.setups.update({
+                            f"{name} @ Model 3": self._setup_states(sc)
+                            for name, sc in model3_scanners.items()})
                         # Same pass, same lock: the price table and the setup
                         # table are read together by the dashboard, so publishing
                         # them under one lock keeps them from disagreeing about

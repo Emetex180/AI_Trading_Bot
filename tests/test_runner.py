@@ -1154,6 +1154,74 @@ def test_model_2_is_never_built_unless_the_setting_is_on(tmp_path, monkeypatch):
     assert len(_FakeScanner.instances) == 1
 
 
+def test_model_3_scanner_runs_independently_on_the_shared_market_poll(
+        tmp_path, monkeypatch):
+    """Model 3 gains its own engine but never gains an MT5 connection or poll."""
+    settings, maker = _env(tmp_path, monkeypatch)
+    market = _FakeMarket()
+    jobs = _jobs(
+        replace(settings, model_3_enabled=True, scanner_poll_interval_ms=50),
+        maker,
+        market_factory=lambda c, s: market,
+        model3_scanner_factory=lambda a, s, r, eq: _FakeScanner(a, r),
+    )
+
+    assert jobs.start_live()["ok"] is True
+    assert _wait_for(lambda: jobs.live_state()["state"] == LIVE_RUNNING)
+    assert _wait_for(lambda: len(_FakeScanner.instances) == 2)
+    model_1, model_3 = _FakeScanner.instances
+    assert model_1.warmed == model_3.warmed == 3
+    assert _wait_for(lambda: model_1.steps >= 2 and model_3.steps >= 2)
+    assert _wait_for(lambda: "TEST @ Model 3" in jobs.live_state()["setups"])
+    assert "TEST" in jobs.live_state()["setups"]
+
+    jobs.stop_live(timeout=5)
+    assert model_1.steps == model_3.steps == market.polls
+
+
+def test_all_models_share_one_mt5_client_and_one_market_poll(tmp_path, monkeypatch):
+    """Enabling Models 2 and 3 never initializes a second terminal session."""
+    settings, maker = _env(tmp_path, monkeypatch)
+    market = _FakeMarket()
+    clients = []
+    jobs = _jobs(
+        replace(settings, model_2_enabled=True, model_3_enabled=True,
+                scanner_poll_interval_ms=50),
+        maker,
+        client_factory=_recording_factory(clients),
+        market_factory=lambda c, s: market,
+        model2_scanner_factory=lambda a, s, r, eq: _FakeScanner(a, r),
+        model3_scanner_factory=lambda a, s, r, eq: _FakeScanner(a, r),
+    )
+
+    assert jobs.start_live()["ok"] is True
+    assert _wait_for(lambda: jobs.live_state()["state"] == LIVE_RUNNING)
+    assert _wait_for(lambda: len(_FakeScanner.instances) == 3)
+    assert len(clients) == 1
+    assert clients[0].connected is True
+    model1, model2, model3 = _FakeScanner.instances
+    assert _wait_for(lambda: min(model1.steps, model2.steps, model3.steps) >= 2)
+
+    jobs.stop_live(timeout=5)
+    assert clients[0].connected is False
+    assert model1.steps == model2.steps == model3.steps == market.polls
+
+
+def test_model_3_is_never_built_unless_the_setting_is_on(tmp_path, monkeypatch):
+    settings, maker = _env(tmp_path, monkeypatch)
+    built = []
+    jobs = _jobs(settings, maker,
+                 model3_scanner_factory=lambda a, s, r, eq: built.append(a))
+
+    assert jobs.start_live()["ok"] is True
+    assert _wait_for(lambda: jobs.live_state()["state"] == LIVE_RUNNING)
+    assert _wait_for(lambda: bool(_FakeScanner.instances))
+
+    jobs.stop_live(timeout=5)
+    assert built == []
+    assert len(_FakeScanner.instances) == 1
+
+
 # --------------------------------------------------------------------------- #
 # Session-hours gate
 #

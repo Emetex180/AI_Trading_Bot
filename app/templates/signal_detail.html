@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import dir_badge, status_badge, empty %}
+{% from "_macros.html" import dir_badge, status_badge, outcome_badge, empty %}
 {% block title %}Signal #{{ s.id }} — 3rader Console{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -25,6 +25,7 @@
       <table class="table kv-table">
         <tbody>
           <tr><th>Asset</th><td class="fw-semibold">{{ s.asset }}</td></tr>
+          <tr><th>Strategy</th><td>{{ (s.model or 'MODEL_1') | replace('_', ' ') }}</td></tr>
           <tr><th>Entry price</th><td class="mono">{{ s.entry | price(s.asset) }}</td></tr>
           <tr><th>Stop loss</th><td class="mono">{{ s.sl | price(s.asset) }}</td></tr>
           <tr><th>Take profit</th><td class="mono">{{ s.tp | price(s.asset) }}</td></tr>
@@ -74,7 +75,7 @@
               <td>{{ s.target_kind or '—' }}
                   {% if s.target_price %}@ <span class="mono">{{ s.target_price | price(s.asset) }}</span>{% endif %}
                   {% if s.target_grade %}<span class="badge tone-accent ms-1">{{ s.target_grade }}</span>{% endif %}</td></tr>
-          <tr><th>Stop anchor</th>
+          <tr><th>{{ 'H1 purge-candle stop anchor' if s.model == 'MODEL_3' else 'Stop anchor' }}</th>
               <td class="mono">{{ s.structure_extreme_price | price(s.asset) }}
                   <span class="text-muted small">({{ s.structure_time_ny | ny }})</span></td></tr>
           <tr><th>Risk / reward</th>
@@ -126,17 +127,20 @@
       <div class="card-header">Execution attempts</div>
       <div class="table-responsive">
       <table class="table">
-        <thead><tr><th>Status</th><th>Lots</th><th>Reason</th><th>Time (NY)</th></tr></thead>
+        <thead><tr><th>Status</th><th>Paper outcome</th><th>P&amp;L (R)</th><th>Lots</th><th>Reason</th><th>Requested (NY)</th><th>Exit (NY)</th></tr></thead>
         <tbody>
         {% for e in executions %}
           <tr>
             <td>{{ status_badge(e.status) }}</td>
+            <td>{{ outcome_badge(e.outcome) if e.outcome else '—' }}</td>
+            <td class="mono">{{ '%.2f' | format(e.pnl_r) if e.outcome in ['WIN', 'LOSS'] else '—' }}</td>
             <td class="mono">{{ e.lots | num(2) }}</td>
             <td class="small text-muted">{{ e.reason }}</td>
             <td class="mono text-muted small">{{ e.requested_at_utc | ny }}</td>
+            <td class="mono text-muted small">{{ e.exit_time_utc | ny if e.exit_time_utc else '—' }}</td>
           </tr>
         {% else %}
-          {{ empty(4, 'No execution attempts.') }}
+          {{ empty(7, 'No execution attempts.') }}
         {% endfor %}
         </tbody>
       </table>

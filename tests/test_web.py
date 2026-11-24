@@ -162,6 +162,40 @@ def test_signals_page_filters():
     assert "101.70" in appr and "99.00" not in appr  # rejected row gone
 
 
+def test_model3_dashboard_statistics_filter_and_paper_outcome():
+    repo = _repo()
+    signal = _signal(
+        asset="M3TEST", model="MODEL_3", setup_id="model3-dashboard",
+        cisd_tf="M5", fvg_direction="bullish")
+    row = repo.save_signal(signal)
+    repo.save_trade(ExecutionResult(
+        asset=signal.asset, symbol=signal.asset, direction=signal.direction,
+        signal_fingerprint=signal.fingerprint(), entry=signal.entry,
+        sl=signal.sl, tp=signal.tp, lots=0.0, status="SKIPPED",
+        reason="model3_paper_forward_test_no_broker_order",
+        requested_at_utc=signal.entry_time_utc, outcome="WIN",
+        exit_price=signal.tp, exit_time_utc=signal.entry_time_utc,
+        pnl_r=signal.rr, bars_held=1), signal_id=row.id)
+    client = _client(
+        repo, settings=replace(get_settings(), model_3_enabled=True,
+                               flask_secret_key="test-secret"))
+
+    dashboard = client.get("/console").get_data(as_text=True)
+    assert "Model 3 · H1 → M5 → M1" in dashboard
+    assert "enabled · shared MT5 execution" in dashboard
+    assert "Paper wins / losses" in dashboard
+    assert "Paper total R" in dashboard
+
+    listing = client.get("/console/signals?model=MODEL_3").get_data(as_text=True)
+    assert "M3TEST" in listing
+    assert "MODEL 3" in listing
+
+    detail = client.get(f"/console/signals/{row.id}").get_data(as_text=True)
+    assert "Paper outcome" in detail
+    assert "WIN" in detail
+    assert "P&amp;L (R)" in detail
+
+
 def test_signal_detail_shows_ai_and_executions():
     repo = _repo()
     row = _save_signal(repo, ai_status="AI_ANALYZED", ai_decision="agree",

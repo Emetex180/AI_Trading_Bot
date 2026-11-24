@@ -27,12 +27,14 @@ from . import time_utils as tu
 from .risk_manager import RiskDecision, RiskManager, compute_rr
 
 # Which model produced a signal. Model 1 is the ICT sequence the bot has always
-# run; MODEL_2 is the session-liquidity purge model (see :mod:`trading.model2`).
-# The two are independent engines that share this schema, so every signal has to
+# run; MODEL_2 is the session-liquidity purge model (see :mod:`trading.model2`);
+# MODEL_3 is the hourly liquidity purge model (see :mod:`trading.model3`).
+# The three are independent engines that share this schema, so every signal has to
 # say which one it came from — the column is what makes that visible in the
 # database, on the dashboard and in an alert.
 MODEL_1 = "MODEL_1"
 MODEL_2 = "MODEL_2"
+MODEL_3 = "MODEL_3"
 
 # Signal lifecycle states.
 PENDING = "PENDING"            # deterministic rules + risk passed, awaiting AI
@@ -94,7 +96,7 @@ class SetupCandidate:
     fvg_lower: float = 0.0
     fvg_upper: float = 0.0
     fvg_formation_time_ny: datetime | None = None
-    # SL anchor: the M5 candle that took the liquidity.
+    # SL anchor: the producing model's liquidity-taking candle extreme.
     structure_extreme_price: float = 0.0
     structure_time_ny: datetime | None = None
     # TP target: the nearest valid liquidity pull in the trade direction.

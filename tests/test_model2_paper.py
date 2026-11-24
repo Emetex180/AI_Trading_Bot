@@ -7,19 +7,20 @@ import pytest
 from runner import _default_model2_scanner_factory
 from scanner import AssetScanner
 from trading.executor import Executor
+from trading.model2_live import Model2LiveScanner
 from trading.model2_paper import Model2PaperExecutor, Model2PaperScanner
 from trading.model2_simple import SimplifiedModel2Strategy
 from test_model2 import ASSET, _repo, _settings
 from test_model2_lifecycle import example_signal
 
 
-def test_default_model2_factory_uses_shared_scanner_with_simplified_paper_engine():
+def test_default_model2_factory_uses_shared_executor_with_simplified_live_engine():
     settings, repo = _settings(), _repo()
     scanner = _default_model2_scanner_factory(ASSET, settings, repo, lambda: 1000)
     assert isinstance(scanner, AssetScanner)
-    assert isinstance(scanner, Model2PaperScanner)
+    assert isinstance(scanner, Model2LiveScanner)
     assert isinstance(scanner.engine, SimplifiedModel2Strategy)
-    assert isinstance(scanner.executor, Model2PaperExecutor)
+    assert type(scanner.executor) is Executor
     assert scanner.repo is repo
     assert scanner.settings is settings
 
@@ -65,6 +66,18 @@ def test_paper_state_is_independent_and_restorable():
     second = Model2PaperScanner(ASSET, settings=settings, repo=repo)
     assert "session/level" in second.engine._consumed
     assert second._state_source.startswith("m2_simple_paper_state:")
+
+
+def test_live_scanner_restores_the_existing_paper_consumption_state():
+    settings, repo = _settings(), _repo()
+    paper = Model2PaperScanner(ASSET, settings=settings, repo=repo)
+    paper.engine._consumed["session/legacy-level"] = datetime(2026, 1, 1)
+    paper._persist_paper_state()
+
+    live = Model2LiveScanner(ASSET, settings=settings, repo=repo)
+    assert "session/legacy-level" in live.engine._consumed
+    live._persist_state()
+    assert repo.recent_events_by_source(live._state_source)
 
 
 def test_global_auto_trading_baseline_is_not_changed():

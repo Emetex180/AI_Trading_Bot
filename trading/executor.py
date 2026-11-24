@@ -66,6 +66,14 @@ class ExecutionResult:
     status: str                     # EXECUTION_*
     reason: str                     # "" when SENT
     requested_at_utc: datetime
+    # Optional paper-forward lifecycle. Broker execution results leave these at
+    # their defaults; paper-only executors can mark an intent OPEN for later
+    # closed-candle settlement without changing execution status semantics.
+    outcome: str = ""
+    exit_price: float | None = None
+    exit_time_utc: datetime | None = None
+    pnl_r: float = 0.0
+    bars_held: int = 0
 
     def as_dict(self) -> dict:
         d = self.__dict__.copy()

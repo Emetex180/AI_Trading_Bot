@@ -197,6 +197,6 @@ def test_native_quote_entry_uses_ask_for_buy_and_bid_for_sell():
     assert len(signals) == 1 and signals[0].entry == 102.5
 
 
-def test_production_release_remains_separately_blocked():
-    assert production_blockers() == ("simplified_model2_production_release_not_granted",)
+def test_production_release_uses_the_existing_fail_closed_execution_gates():
+    assert production_blockers() == ()
     assert get_settings().auto_trading is False

@@ -94,6 +94,13 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # DDL itself, so nothing that was already stored changes meaning.
     ("signals", "model", "VARCHAR(16) NOT NULL DEFAULT 'MODEL_1'"),
     ("signals", "model_meta", "TEXT NOT NULL DEFAULT '{}'"),
+    # Paper-forward lifecycle on execution attempts. Existing real and skipped
+    # attempts remain unclassified (empty outcome); only paper scanners opt in.
+    ("trades", "outcome", "VARCHAR(16) NOT NULL DEFAULT ''"),
+    ("trades", "exit_price", "FLOAT"),
+    ("trades", "exit_time_utc", "DATETIME"),
+    ("trades", "pnl_r", "FLOAT NOT NULL DEFAULT 0"),
+    ("trades", "bars_held", "INTEGER NOT NULL DEFAULT 0"),
     # 3rader account fields. Added to an existing ``users`` table by ALTER, so
     # each carries a default an existing row can be given without a rewrite.
     # ``updated_at``/``deleted_at`` are nullable for the same reason — NULL is
@@ -308,6 +315,7 @@ class Repository:
 
     def find_signals(self, *, status: str | None = None, asset: str | None = None,
                      direction: str | None = None, session: str | None = None,
+                     model: str | None = None,
                      date_from: datetime | None = None,
                      date_to: datetime | None = None,
                      limit: int = 500) -> list[m.Signal]:
@@ -335,6 +343,8 @@ class Repository:
             stmt = stmt.where(m.Signal.direction == direction)
         if session:
             stmt = stmt.where(m.Signal.session_primary == session)
+        if model:
+            stmt = stmt.where(m.Signal.model == model)
         if date_from is not None:
             stmt = stmt.where(m.Signal.entry_time_utc >= date_from)
         if date_to is not None:
@@ -415,6 +425,11 @@ class Repository:
             status=result.status,
             reason=result.reason,
             requested_at_utc=result.requested_at_utc,
+            outcome=getattr(result, "outcome", ""),
+            exit_price=getattr(result, "exit_price", None),
+            exit_time_utc=getattr(result, "exit_time_utc", None),
+            pnl_r=getattr(result, "pnl_r", 0.0),
+            bars_held=getattr(result, "bars_held", 0),
         )
         self.session.add(row)
         self.session.commit()
@@ -439,6 +454,80 @@ class Repository:
         if status is not None:
             stmt = stmt.where(m.Trade.status == status)
         return int(self.session.execute(stmt).scalar_one())
+
+    def open_paper_trades(self, *, model: str, asset: str | None = None
+                          ) -> list[tuple[m.Trade, m.Signal]]:
+        """Persisted OPEN paper positions and their producing signals."""
+        stmt = (select(m.Trade, m.Signal)
+                .join(m.Signal, m.Trade.signal_id == m.Signal.id)
+                .where(m.Signal.model == model, m.Trade.outcome == "OPEN")
+                .order_by(m.Trade.id))
+        if asset is not None:
+            stmt = stmt.where(m.Trade.asset == asset)
+        return list(self.session.execute(stmt).all())
+
+    def close_paper_trade(self, trade_id: int, *, outcome: str,
+                          exit_price: float, exit_time_utc: datetime,
+                          pnl_r: float, bars_held: int) -> m.Trade | None:
+        """Settle one OPEN paper position exactly once."""
+        if outcome not in {"WIN", "LOSS"}:
+            raise ValueError(f"invalid paper outcome: {outcome}")
+        row = self.session.get(m.Trade, trade_id)
+        if row is None or row.outcome != "OPEN":
+            return None
+        row.outcome = outcome
+        row.exit_price = float(exit_price)
+        row.exit_time_utc = exit_time_utc
+        row.pnl_r = float(pnl_r)
+        row.bars_held = max(1, int(bars_held))
+        self.session.commit()
+        return row
+
+    def model_performance(self, model: str) -> dict[str, int | float]:
+        """Independent persisted signal and paper-performance statistics."""
+        def signal_count(status: str | None = None) -> int:
+            stmt = (select(func.count()).select_from(m.Signal)
+                    .where(m.Signal.model == model))
+            if status is not None:
+                stmt = stmt.where(m.Signal.status == status)
+            return int(self.session.execute(stmt).scalar_one())
+
+        def trade_count(*, status: str | None = None,
+                        outcome: str | None = None) -> int:
+            stmt = (select(func.count()).select_from(m.Trade)
+                    .join(m.Signal, m.Trade.signal_id == m.Signal.id)
+                    .where(m.Signal.model == model))
+            if status is not None:
+                stmt = stmt.where(m.Trade.status == status)
+            if outcome is not None:
+                stmt = stmt.where(m.Trade.outcome == outcome)
+            return int(self.session.execute(stmt).scalar_one())
+
+        wins = trade_count(outcome="WIN")
+        losses = trade_count(outcome="LOSS")
+        closed = wins + losses
+        total_r_stmt = (select(func.coalesce(func.sum(m.Trade.pnl_r), 0.0))
+                        .select_from(m.Trade)
+                        .join(m.Signal, m.Trade.signal_id == m.Signal.id)
+                        .where(m.Signal.model == model,
+                               m.Trade.outcome.in_(("WIN", "LOSS"))))
+        total_r = float(self.session.execute(total_r_stmt).scalar_one())
+
+        return {
+            "signals_total": signal_count(),
+            "signals_approved": signal_count("APPROVED"),
+            "signals_rejected": signal_count("REJECTED"),
+            "paper_trades": trade_count(),
+            "paper_open": trade_count(outcome="OPEN"),
+            "paper_wins": wins,
+            "paper_losses": losses,
+            "paper_closed": closed,
+            "paper_win_rate": wins / closed if closed else 0.0,
+            "paper_total_r": total_r,
+            "paper_skipped": trade_count(status="SKIPPED"),
+            "orders_sent": trade_count(status="SENT"),
+            "orders_failed": trade_count(status="FAILED"),
+        }
 
     def count_backtests(self) -> int:
         return int(self.session.execute(

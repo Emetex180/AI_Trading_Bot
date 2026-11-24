@@ -202,6 +202,47 @@
 
 <div id="new-signals" class="mb-4"></div>
 
+{# Model 3 stays visibly separate from aggregate platform statistics. It shares
+   the global execution gate and has its own MODEL_3_ENABLED gate. Current
+   purge/CISD/FVG stages appear above under "asset @ Model 3". #}
+<div class="card mb-4" id="model3-card">
+  <div class="card-header">
+    <span>Model 3 · H1 → M5 → M1</span>
+    <span class="badge tone-{{ 'success' if model3_enabled else 'secondary' }}">
+      {{ 'enabled · shared MT5 execution' if model3_enabled else 'disabled' }}
+    </span>
+  </div>
+  <div class="card-body">
+    <p class="card-note">
+      Hourly liquidity purge, five-minute CISD, then one-minute FVG entry.
+      Monitoring stages are published in <strong>Setup states</strong>. Approved
+      entries use the shared risk sizing and MT5 order funnel, subject to both
+      MODEL_3_ENABLED and the global AUTO_TRADING gate.
+    </p>
+    <div class="stat-grid">
+      {{ stat('Model 3 signals', model3_stats.signals_total) }}
+      {{ stat('Approved entries', model3_stats.signals_approved, 'success') }}
+      {{ stat('Open paper trades', model3_stats.paper_open, 'info') }}
+      {{ stat('Paper wins / losses',
+              model3_stats.paper_wins ~ ' / ' ~ model3_stats.paper_losses,
+              'success' if model3_stats.paper_total_r > 0 else 'muted') }}
+      {{ stat('Paper win rate',
+              ('%.1f' | format(model3_stats.paper_win_rate * 100)) ~ '%',
+              '', model3_stats.paper_closed ~ ' closed') }}
+      {{ stat('Paper total R',
+              ('%.2f' | format(model3_stats.paper_total_r)) if model3_stats.paper_closed else '—',
+              'success' if model3_stats.paper_total_r > 0 else
+              ('danger' if model3_stats.paper_total_r < 0 else 'muted')) }}
+      {{ stat('Broker orders sent', model3_stats.orders_sent,
+              'success' if model3_stats.orders_sent else 'muted') }}
+    </div>
+    <div class="mt-3">
+      <a class="btn btn-sm btn-outline-secondary"
+         href="{{ url_for('signals_page', model='MODEL_3') }}">Model 3 records</a>
+    </div>
+  </div>
+</div>
+
 <div class="stat-grid mb-4">
   {{ stat('Signals (total)', stats.signals_total, id='stat-signals-total') }}
   {{ stat('Approved', stats.signals_approved, 'success') }}

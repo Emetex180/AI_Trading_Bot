@@ -3,8 +3,8 @@
 The preserved route-based implementation remains in :mod:`trading.model2` for
 research and historical compatibility. This module is the active strategy and
 contains only the five selected rules: session-liquidity purge, CISD, FVG entry,
-structural stop and liquidity target. Production release remains independently
-blocked by the existing executor controls.
+structural stop and liquidity target. Broker submission remains independently
+blocked unless both MODEL_2_ENABLED and the shared AUTO_TRADING gate are on.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ MODEL2_SIMPLE_VERSION = "2.0"
 PURGE_TIMEFRAME = "M15"
 CISD_TIMEFRAME = "M5"
 ENTRY_TIMEFRAME = "M1"
-PRODUCTION_BLOCKERS = ("simplified_model2_production_release_not_granted",)
+PRODUCTION_BLOCKERS: tuple[str, ...] = ()
 
 WAITING = "WAITING"
 WAITING_FOR_CISD = "WAITING_FOR_CISD"
@@ -410,7 +410,7 @@ class SimplifiedModel2Strategy:
             "stop_rule": "M15_PURGE_EXTREME",
             "target_rule": "NEAREST_UNCONSUMED_OPPOSING_SESSION_LEVEL_PRIOR_3_TRADING_DAYS",
             "target_ids": sorted(v.identity for v in selected),
-            "production_executable": False,
+            "production_executable": True,
         }
         signal = Signal(
             asset=self.asset.name, direction=setup.direction, entry=entry,

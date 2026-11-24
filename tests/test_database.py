@@ -123,6 +123,12 @@ def test_counts_and_filtered_signals():
     assert [x.id for x in found] == [a.id]
     assert r.find_signals(asset="NOPE") == []
 
+    model3 = r.save_signal(_signal(
+        asset="M3TEST", model="MODEL_3", setup_id="model3-filter",
+        entry=102.0, liquidity_price=98.0))
+    assert [x.id for x in r.find_signals(model="MODEL_3")] == [model3.id]
+    assert all(x.model == "MODEL_1" for x in r.find_signals(model="MODEL_1"))
+
 
 def test_trades_for_fingerprint():
     from trading.executor import ExecutionResult
@@ -286,6 +292,25 @@ def test_ensure_schema_keeps_existing_rows(tmp_path):
     with engine.connect() as conn:
         rows = conn.execute(text("SELECT fingerprint, asset FROM signals")).all()
     assert rows == [("fp1", "US100")]
+
+
+def test_ensure_schema_adds_paper_outcome_columns_to_legacy_trades(tmp_path):
+    """Model 3 paper results must work on the existing production database."""
+    from sqlalchemy import text
+
+    from database.repository import ensure_schema
+
+    engine = create_engine(f"sqlite:///{tmp_path/'legacy-trades.db'}", future=True)
+    Base.metadata.create_all(engine)
+    paper_columns = {"outcome", "exit_price", "exit_time_utc", "pnl_r", "bars_held"}
+    with engine.begin() as conn:
+        for column in paper_columns:
+            conn.execute(text(f"ALTER TABLE trades DROP COLUMN {column}"))
+    assert not (paper_columns & _columns(engine, "trades"))
+
+    ensure_schema(engine)
+
+    assert paper_columns <= _columns(engine, "trades")
 
 
 def test_the_dashboard_entry_point_migrates_an_existing_database(tmp_path):

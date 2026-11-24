@@ -462,11 +462,14 @@ def create_app(settings: Settings | None = None,
             "assets_enabled": sum(1 for a in assets if a["enabled"]),
             "assets_total": len(assets),
         }
+        model3_stats = repo.model_performance("MODEL_3")
         # Rendered once so the page is useful before the first poll returns.
         job_state = jobs.status()
         return render_template(
             "index.html",
             stats=stats,
+            model3_stats=model3_stats,
+            model3_enabled=bool(getattr(cfg, "model_3_enabled", False)),
             job_state=job_state,
             recent_signals=repo.recent_signals(12),
             recent_events=repo.recent_events(8),
@@ -485,13 +488,15 @@ def create_app(settings: Settings | None = None,
         repo = g.repo
         asset = (request.args.get("asset") or "").strip() or None
         status = (request.args.get("status") or "").strip() or None
-        rows = repo.find_signals(status=status, asset=asset, limit=500)
+        model = (request.args.get("model") or "").strip() or None
+        rows = repo.find_signals(status=status, asset=asset, model=model, limit=500)
         return render_template(
             "signals.html",
             rows=rows,
             assets=asset_choices(cfg, repo),
             filter_asset=asset,
             filter_status=status,
+            filter_model=model,
         )
 
     @app.get("/console/signals/<int:signal_id>")

@@ -5,7 +5,7 @@
 <div class="page-head">
   <div>
     <h1 class="page-title">Signals</h1>
-    <p class="page-sub">{{ rows | length }} setup(s) shown{% if filter_asset or filter_status %}, filtered{% endif %}.</p>
+    <p class="page-sub">{{ rows | length }} setup(s) shown{% if filter_asset or filter_status or filter_model %}, filtered{% endif %}.</p>
   </div>
 </div>
 
@@ -20,6 +20,15 @@
     </select>
   </div>
   <div>
+    <label class="form-label d-block" for="f-model">Model</label>
+    <select name="model" id="f-model" class="form-select form-select-sm">
+      <option value="">All models</option>
+      {% for model in ['MODEL_1', 'MODEL_2', 'MODEL_3'] %}
+      <option value="{{ model }}" {{ 'selected' if filter_model == model }}>{{ model | replace('_', ' ') }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div>
     <label class="form-label d-block" for="f-status">Status</label>
     <select name="status" id="f-status" class="form-select form-select-sm">
       <option value="">All statuses</option>
@@ -30,7 +39,7 @@
   </div>
   <div class="ms-auto d-flex gap-2">
     <button class="btn btn-sm btn-primary">Apply</button>
-    {% if filter_asset or filter_status %}
+    {% if filter_asset or filter_status or filter_model %}
     <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('signals_page') }}">Clear</a>
     {% endif %}
   </div>
@@ -51,7 +60,7 @@
        app.css pins the first column to the left edge so that a reader panning
        the levels on a phone can still see which row they are reading. #}
     <thead>
-      <tr><th>#</th><th>Asset</th><th>Dir</th><th>Entry</th>
+      <tr><th>#</th><th>Asset</th><th>Model</th><th>Dir</th><th>Entry</th>
           <th class="text-end">SL</th><th class="text-end">TP</th>
           <th class="text-end">RR</th>
           <th class="table-hide-md">Entry (NY)</th>
@@ -64,6 +73,7 @@
       <tr class="row-link" onclick="location.href='{{ url_for('signal_detail', signal_id=s.id) }}'">
         <td class="text-muted mono">{{ s.id }}</td>
         <td class="fw-semibold">{{ s.asset }}</td>
+        <td class="text-muted">{{ (s.model or 'MODEL_1') | replace('_', ' ') }}</td>
         <td>{{ dir_badge(s.direction) }}</td>
         <td class="mono">{{ s.entry | price(s.asset) }}</td>
         <td class="text-end mono text-muted">{{ s.sl | price(s.asset) }}</td>
@@ -76,7 +86,7 @@
         <td>{{ status_badge(s.status) }}</td>
       </tr>
     {% else %}
-      {{ empty(12, 'No signals match the filter.') }}
+      {{ empty(13, 'No signals match the filter.') }}
     {% endfor %}
     </tbody>
   </table>

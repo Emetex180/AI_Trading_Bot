@@ -71,7 +71,7 @@ class Signal(Base):
     fvg_lower: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     fvg_upper: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     fvg_formation_time_ny: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # Stop anchor: the M5 candle that took the liquidity the stop sits behind.
+    # Stop anchor: the producing model's liquidity-taking candle extreme.
     structure_extreme_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     structure_time_ny: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # Take-profit target: the liquidity pull the trade is aimed at, which is a
@@ -86,8 +86,9 @@ class Signal(Base):
     # Deterministic setup identity and the state the engine settled in.
     setup_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="")
-    # Which model produced this signal — MODEL_1 (the ICT sequence) or MODEL_2
-    # (the session-liquidity purge model). Defaults to MODEL_1 so every row that
+    # Which model produced this signal — MODEL_1 (the original ICT sequence),
+    # MODEL_2 (the session-liquidity purge model), or MODEL_3 (the hourly
+    # liquidity purge model). Defaults to MODEL_1 so every row that
     # already exists keeps its meaning when the column is added.
     # ``server_default`` as well as ``default``: the Python-side default only
     # applies to ORM inserts, so a database built by ``create_all`` would carry
@@ -146,6 +147,16 @@ class Trade(Base):
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     requested_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
                                                        default=_utcnow)
+    # Paper-forward lifecycle. Empty on legacy and real execution attempts;
+    # Model 3 records OPEN, then WIN/LOSS as later closed M1 candles touch TP/SL.
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False, default="",
+                                         server_default="")
+    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_time_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    pnl_r: Mapped[float] = mapped_column(Float, nullable=False, default=0.0,
+                                         server_default="0")
+    bars_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                           server_default="0")
 
     signal: Mapped["Signal"] = relationship(back_populates="executions")
 

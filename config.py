@@ -298,8 +298,8 @@ class Settings:
     model_1_enabled: bool = True
 
     # --- Model 2: provisional five-minute reconstruction --------------------
-    # Independent observation engine. Enabling it does NOT approve an entry:
-    # Q03/Q11 remain unresolved and every executable route is hard-blocked.
+    # Independent strategy and execution gate. It can submit only when this and
+    # the global AUTO_TRADING gate are both enabled.
     model_2_enabled: bool = False
     # Legacy field retained for compatibility; R02 uses THREE prior trading
     # days plus current-day initiation levels, not a configurable calendar span.
@@ -415,10 +415,14 @@ class Settings:
     #: elsewhere, or any process that must not touch MT5.
     engine_autostart: bool = True
 
-    # Appended so every pre-existing positional field retains its meaning.
-    # Requested Model 2 policy is never a bypass of unresolved Q03/Q11.
+    #: The requested Model 2 policy is never a bypass of unresolved Q03/Q11.
     model_2_rules_approved: bool = False
     model_2_entry_routes: list[str] = field(default_factory=list)
+
+    # --- Model 3: hourly liquidity purge ------------------------------------
+    # Independent strategy (H1 purge → M5 CISD → M1 FVG) and execution gate.
+    # Disabled by default; broker submission also requires AUTO_TRADING.
+    model_3_enabled: bool = False
 
     @property
     def effective_auto_trading(self) -> bool:
@@ -560,6 +564,8 @@ def _build_settings() -> Settings:
         model_2_lookback_days=_env_int("MODEL_2_LOOKBACK_DAYS", 3),
         model_2_rules_approved=_env_bool("MODEL_2_RULES_APPROVED", default=False),
         model_2_entry_routes=_env_list("MODEL_2_ENTRY_ROUTES", []),
+        # --- Model 3: hourly liquidity purge --------------------------------- #
+        model_3_enabled=_env_bool("MODEL_3_ENABLED", default=False),
         # --- Web platform -------------------------------------------------- #
         flask_secret_key=_env_str("FLASK_SECRET_KEY"),
         session_cookie_secure=_env_bool("SESSION_COOKIE_SECURE", default=False),
