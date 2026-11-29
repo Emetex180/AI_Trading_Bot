@@ -25,7 +25,7 @@ Liquidity priority
 Every level carries a :attr:`Level.grade` from :data:`LIQUIDITY_GRADES`, the
 strategy's single priority table:
 
-    VERY_HIGH    previous-day high/low
+    VERY_HIGH    previous-day high/low, Model 3 previous-week high/low
     HIGH         equal highs/lows, session highs/lows, Asian high/low
     MEDIUM_HIGH  London high/low
     MEDIUM       previous-hour high/low, recent swing high/low
@@ -58,6 +58,7 @@ GRADE_RANK: dict[str, int] = {
 
 LIQUIDITY_GRADES: dict[str, str] = {
     "PDH": VERY_HIGH, "PDL": VERY_HIGH,
+    "PWH": VERY_HIGH, "PWL": VERY_HIGH,  # produced only by Model 3
     "EQ_HIGH": HIGH, "EQ_LOW": HIGH,
     "SESSION_HIGH": HIGH, "SESSION_LOW": HIGH,
     "ASIAN_HIGH": HIGH, "ASIAN_LOW": HIGH,
@@ -69,7 +70,7 @@ LIQUIDITY_GRADES: dict[str, str] = {
 _UNKNOWN_GRADE = MEDIUM
 
 _BUY_SIDE_KINDS = frozenset({
-    "PDH", "EQ_HIGH", "SESSION_HIGH", "ASIAN_HIGH", "LONDON_HIGH",
+    "PDH", "PWH", "EQ_HIGH", "SESSION_HIGH", "ASIAN_HIGH", "LONDON_HIGH",
     "PREV_HOUR_HIGH", "SWING_HIGH",
 })
 
@@ -114,7 +115,7 @@ class EqualLevel:
 class Level:
     """A resting liquidity reference (target or sweep level)."""
 
-    kind: str    # PDH|PDL|SESSION_HIGH|SESSION_LOW|ASIAN_HIGH|ASIAN_LOW|
+    kind: str    # PDH|PDL|PWH|PWL|SESSION_HIGH|SESSION_LOW|ASIAN_HIGH|ASIAN_LOW|
                  # LONDON_HIGH|LONDON_LOW|PREV_HOUR_HIGH|PREV_HOUR_LOW|
                  # SWING_HIGH|SWING_LOW|EQ_HIGH|EQ_LOW
     price: float
@@ -143,6 +144,7 @@ class Level:
 #: Display names for alert text.
 LEVEL_LABELS: dict[str, str] = {
     "PDH": "Previous Day High", "PDL": "Previous Day Low",
+    "PWH": "Previous Week High", "PWL": "Previous Week Low",
     "EQ_HIGH": "Equal Highs", "EQ_LOW": "Equal Lows",
     "SESSION_HIGH": "Session High", "SESSION_LOW": "Session Low",
     "ASIAN_HIGH": "Asian High", "ASIAN_LOW": "Asian Low",
@@ -396,8 +398,14 @@ def build_level_snapshot(candles: list, as_of_date: str | None = None,
         levels.append(Level("PREV_HOUR_HIGH", prev.high, prev.t_ny))
         levels.append(Level("PREV_HOUR_LOW", prev.low, prev.t_ny))
 
-    # Swings + equal highs/lows.
-    swings = find_swings(candles, lookback=lookback_swings)
+    levels.extend(swing_levels(candles, lookback_swings, tolerance))
+    return levels
+
+
+def swing_levels(candles: list, lookback: int, tolerance: float) -> list[Level]:
+    """Only confirmed pivots and their equal-high/low clusters."""
+    levels: list[Level] = []
+    swings = find_swings(candles, lookback=lookback)
     for s in swings:
         kind = "SWING_HIGH" if s.is_high else "SWING_LOW"
         levels.append(Level(kind, s.price, s.time_ny))

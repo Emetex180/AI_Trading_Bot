@@ -4,7 +4,7 @@ Synthetic, closed-candle tests only. No MT5 terminal, network, real account, or
 broker order is touched.
 """
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -13,6 +13,7 @@ from trading import time_utils as tu
 from trading.asset_manager import Asset
 from trading.model2_simple import SimplifiedModel2Strategy
 from trading.bars import make_candle
+from trading.liquidity import Level, build_level_snapshot, detect_sweeps
 from trading.model3 import (
     CISD_CONFIRMED, FVG_FOUND, LIQUIDITY_PURGED, NO_SETUP,
     RETRACE_CONFIRMED, TRADE_CONFIRMED, WAITING_FOR_FVG_RETRACE,
@@ -21,6 +22,7 @@ from trading.model3 import (
 from trading.model3_paper import Model3PaperExecutor, Model3PaperScanner
 from trading.strategy import ICTStrategy
 
+from conftest import c
 from test_model2 import _repo
 from test_strategy import build_buy_scenario, build_sell_scenario
 
@@ -63,6 +65,99 @@ def _approved(signals, direction):
             and s.status == "APPROVED"]
 
 
+def _close_purge_hour(engine, history, purge):
+    # One M1 sample per synthetic H1; the next hour finalizes the purge bar.
+    engine.warm(history + [purge])
+    assert engine.feed(c(purge.t_ny + timedelta(hours=1), 100, 101, 99, 100)) == []
+
+
+@pytest.mark.parametrize("kind,bsl,touches", [
+    ("EQ_HIGH", True, (1, 3)), ("PWH", True, ()), ("SWING_HIGH", True, (1,)),
+    ("EQ_LOW", False, (1, 3)), ("PWL", False, ()), ("SWING_LOW", False, (1,)),
+])
+def test_each_approved_pool_can_start_a_correctly_sided_purge(kind, bsl, touches):
+    monday = datetime(2026, 1, 5)
+    history = []
+    if kind in {"PWH", "PWL"}:
+        # Previous NY week straddles New Year. Its high and low occur on
+        # different days, in plateaus (not pivots); an older week is wider.
+        previous = monday - timedelta(weeks=1)
+        history.append(c(previous - timedelta(hours=1), 100, 110, 90, 100))
+        history.extend(c(previous + timedelta(hours=h), 100, 105 if h // 24 == 1 else 102,
+                         95 if h // 24 == 4 else 98, 100) for h in range(7 * 24))
+    for hour in range(6):
+        high = 105 if bsl and hour in touches else 101
+        low = 95 if not bsl and hour in touches else 99
+        history.append(c(monday + timedelta(hours=hour), 100, high, low, 100))
+
+    purge = c(monday + timedelta(hours=6), 100, 106 if bsl else 101, 99 if bsl else 94, 100)
+    engine = _engine(swing_lookback=1, enforce_sessions=False)
+    _close_purge_hour(engine, history, purge)
+
+    direction = "sell" if bsl else "buy"
+    assert set(engine._episodes) == {direction}
+    episode = engine._episodes[direction]
+    assert episode.state == LIQUIDITY_PURGED
+    assert (episode.purge_kind, episode.purge_price) == (kind, 105 if bsl else 95)
+    level = Level(kind, episode.purge_price, purge.t_ny)
+    assert level.buy_side is bsl and level.sell_side is not bsl
+
+
+@pytest.mark.parametrize("bsl", [True, False], ids=["highs", "lows"])
+def test_daily_session_and_previous_hour_sweeps_cannot_start_model3(bsl):
+    monday = datetime(2026, 1, 5)
+    # Flat range: extrema exist for every session and day but are NOT pivots.
+    history = [c(monday + timedelta(hours=h), 100, 101, 99, 100) for h in range(42)]
+    stamp = monday + timedelta(hours=42)  # Tue 18:00 NY, last completed session is NY PM
+    purge = c(stamp, 100, 102 if bsl else 101, 99 if bsl else 98, 100)
+    snapshot = build_level_snapshot(history, as_of_ny=stamp, as_of_date="2026-01-06")
+    side = "HIGH" if bsl else "LOW"
+    assert {ev.level.kind for ev in detect_sweeps(purge, snapshot)} == {
+        "PDH" if bsl else "PDL", f"ASIAN_{side}", f"LONDON_{side}",
+        f"SESSION_{side}", f"PREV_HOUR_{side}",
+    }
+    engine = _engine(enforce_sessions=False)
+    _close_purge_hour(engine, history, purge)
+    assert engine.states() == {"buy": NO_SETUP, "sell": NO_SETUP}
+    # Same candles, different eligibility: Model 1 still takes the daily level.
+    model1 = ICTStrategy(engine.asset)
+    _close_purge_hour(model1, history, purge)
+    assert model1._episodes["sell" if bsl else "buy"].purge_kind == ("PDH" if bsl else "PDL")
+
+
+@pytest.mark.parametrize("with_approved", [False, True])
+def test_unapproved_registry_rows_are_ignored_before_ranking_and_both_sides_veto(
+        monkeypatch, with_approved):
+    now = datetime(2026, 1, 6, 9)
+    # Unknown kinds default to sell-side in the shared Level type. On its
+    # own this row would therefore make a BUY if the allowlist were bypassed.
+    rows = [Level("UNKNOWN_POOL", 99, now)]
+    if with_approved:
+        rows.extend([Level("SWING_LOW", 99, now), Level("PDL", 99, now),
+                     Level("ASIAN_HIGH", 101, now), Level("NY_HIGH", 101, now)])
+    monkeypatch.setattr("trading.model3.swing_levels", lambda *args: rows.copy())
+    engine = _engine(enforce_sessions=False)
+    history = [c(now - timedelta(hours=h), 100, 101, 99, 100) for h in range(5, 0, -1)]
+    _close_purge_hour(engine, history, c(now, 100, 102, 98, 100))
+    assert engine.state("sell") == NO_SETUP
+    if with_approved:
+        assert engine._episodes["buy"].purge_kind == "SWING_LOW"
+    else:
+        assert engine.state("buy") == NO_SETUP
+
+
+@pytest.mark.parametrize("first_offset", [timedelta(minutes=1), -timedelta(weeks=1)],
+                         ids=["truncated-first-hour", "missing-week"])
+def test_partial_or_missing_previous_week_does_not_fall_back(first_offset):
+    monday = datetime(2026, 1, 5)
+    first = monday - timedelta(weeks=1) + first_offset
+    history = [c(first, 100, 105, 95, 100)]
+    history.extend(c(monday + timedelta(hours=h), 100, 101, 99, 100) for h in range(5))
+    engine = _engine(enforce_sessions=False)
+    _close_purge_hour(engine, history, c(monday + timedelta(hours=5), 100, 106, 99, 100))
+    assert engine.states() == {"buy": NO_SETUP, "sell": NO_SETUP}
+
+
 def test_h1_sell_side_purge_bullish_m5_cisd_and_bullish_m1_fvg_entry():
     """SSL purge creates BUY; M5 confirmation and bullish M1 FVG follow in order."""
     engine = _engine()
@@ -86,10 +181,11 @@ def test_h1_sell_side_purge_bullish_m5_cisd_and_bullish_m1_fvg_entry():
         TRADE_CONFIRMED,
     ]
     sig = _approved(signals, "buy")[0]
-    assert sig.liquidity_type == "PDL"
+    assert sig.liquidity_type == "SWING_LOW"  # also the PDL, but qualifies as a pivot
     assert sig.liquidity_price == pytest.approx(100.0)
     assert sig.cisd_tf == "M5"
     assert sig.fvg_direction == "bullish"
+    assert (sig.fvg_lower, sig.fvg_upper, sig.entry) == pytest.approx((101.20, 101.55, 101.45))
     assert sig.cisd_confirm_time_ny < sig.fvg_formation_time_ny < sig.entry_time_ny
 
 
@@ -116,10 +212,11 @@ def test_h1_buy_side_purge_bearish_m5_cisd_and_bearish_m1_fvg_entry():
         TRADE_CONFIRMED,
     ]
     sig = _approved(signals, "sell")[0]
-    assert sig.liquidity_type == "PDH"
+    assert sig.liquidity_type == "SWING_HIGH"  # also the PDH, but qualifies as a pivot
     assert sig.liquidity_price == pytest.approx(100.0)
     assert sig.cisd_tf == "M5"
     assert sig.fvg_direction == "bearish"
+    assert (sig.fvg_lower, sig.fvg_upper, sig.entry) == pytest.approx((98.40, 98.80, 98.50))
     assert sig.cisd_confirm_time_ny < sig.fvg_formation_time_ny < sig.entry_time_ny
 
 
@@ -130,7 +227,7 @@ def test_no_entry_without_preceding_m5_cisd():
     engine.warm(warm)
 
     # Remove the first post-purge M5 reclaim: every constituent minute stays
-    # wholly above the swept PDL, so cisd.confirm() cannot return a candle.
+    # wholly above the swept swing low, so cisd.confirm() cannot return a candle.
     level = 100.0
     for candle in feed[:5]:
         candle.open = 100.6

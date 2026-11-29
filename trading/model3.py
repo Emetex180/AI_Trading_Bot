@@ -46,7 +46,7 @@ from .asset_manager import Asset
 from .fvg import FVG, classify, closes_inside, fvg_on_tail
 from .indicators import atr
 from .liquidity import (Level, build_level_snapshot, detect_sweeps, grade_at_least,
-                        select_tp_target, strongest_purge)
+                        select_tp_target, strongest_purge, swing_levels)
 from .risk_manager import (EfficiencyWeights, RiskManager, compute_rr,
                            efficiency_score, risk_reward_points)
 from .signal_engine import (MODEL_3, Signal, SetupCandidate, build_setup_id,
@@ -81,6 +81,9 @@ _FVG_ESTABLISHED = frozenset({FVG_FOUND, WAITING_FOR_FVG_RETRACE, RETRACE_CONFIR
 # --------------------------------------------------------------------------- #
 
 MIN_HISTORY_H1_DEFAULT = 24
+
+# Eligibility for the H1 purge only; the independent TP inventory is unchanged.
+_PURGE_KINDS = frozenset({"EQ_HIGH", "PWH", "SWING_HIGH", "EQ_LOW", "PWL", "SWING_LOW"})
 
 
 def _as_list(value) -> list[str]:
@@ -299,22 +302,33 @@ class Model3Strategy:
     # ------------------------------------------------------------------ #
     # Step 1 — 1H liquidity purge
     # ------------------------------------------------------------------ #
+    def _previous_week_levels(self, history: list, as_of_ny: datetime) -> list[Level]:
+        """Last NY calendar week's extremes; never use a truncated warm-up week."""
+        this_monday = (as_of_ny - timedelta(days=as_of_ny.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        last_monday = this_monday - timedelta(weeks=1)
+        # The first H1 bucket may be partial: use the actual feed start, not
+        # its rounded-down H1 timestamp, to decide if the week is observable.
+        if not self.stream.m1 or self.stream.m1[0].t_ny > last_monday:
+            return []
+        week = [c for c in history if last_monday <= c.t_ny < this_monday]
+        if not week:
+            return []
+        high = max(week, key=lambda c: c.high)
+        low = min(week, key=lambda c: c.low)
+        return [Level("PWH", high.high, high.t_ny), Level("PWL", low.low, low.t_ny)]
+
     def _on_h1_closed(self, h1_candle) -> None:
         h1_list = self.stream.h1()
         history = h1_list[:-1]                     # exclude the new H1 candle
         if len(h1_list) < self.min_history_h1:
             return
 
-        tol = self._eq_tolerance()
-        levels = build_level_snapshot(
-            history,
-            as_of_date=h1_candle.t_ny.strftime("%Y-%m-%d"),
-            as_of_ny=h1_candle.t_ny,
-            lookback_swings=self.swing_lookback,
-            swing_tolerance=tol,
-            session_lookback_days=self.session_lookback_days,
-        )
-        events = detect_sweeps(h1_candle, levels)
+        levels = swing_levels(history, self.swing_lookback, self._eq_tolerance(history))
+        levels.extend(self._previous_week_levels(history, h1_candle.t_ny))
+        # Fail closed before ranking *or* the both-sides veto: an excluded
+        # level must neither create a premise nor suppress an approved one.
+        events = detect_sweeps(h1_candle, [lvl for lvl in levels if lvl.kind in _PURGE_KINDS])
 
         bullish = strongest_purge(events, "bullish")
         bearish = strongest_purge(events, "bearish")
@@ -858,9 +872,10 @@ class Model3Strategy:
     def _atr_m5(self) -> float:
         return atr(self.stream.m5(), period=14)
 
-    def _eq_tolerance(self) -> float:
-        """Equal-high/low tolerance derived from the closed H1 ATR."""
-        value = atr(self.stream.h1(), period=14)
+    @staticmethod
+    def _eq_tolerance(h1: list) -> float:
+        """Equal-high/low tolerance derived from the supplied closed H1 history."""
+        value = atr(h1, period=14)
         return value * 0.2 if value > 0 else 0.0
 
     def _tick_size(self) -> float:
@@ -886,7 +901,7 @@ class Model3Strategy:
             as_of_date=candle.t_ny.strftime("%Y-%m-%d"),
             as_of_ny=candle.t_ny,
             lookback_swings=self.swing_lookback,
-            swing_tolerance=self._eq_tolerance(),
+            swing_tolerance=self._eq_tolerance(h1),
             session_lookback_days=self.session_lookback_days,
         )
 
