@@ -16,6 +16,7 @@ from scanner import AssetScanner
 from trading import time_utils as tu
 from trading.asset_manager import Asset
 from trading.executor import Executor
+from trading.model2 import Model2RiskManager
 from trading.model2_simple import SimplifiedModel2Strategy
 
 
@@ -32,7 +33,8 @@ class Model2LiveScanner(AssetScanner):
         strategy = engine or SimplifiedModel2Strategy(
             asset, settings=cfg, quote_entries=live_quotes)
         shared_executor = executor or Executor(
-            settings=cfg, spec=getattr(asset, "spec", None), asset=asset)
+            settings=cfg, spec=getattr(asset, "spec", None), asset=asset,
+            risk_manager=Model2RiskManager(settings=cfg, spec=asset.spec))
         super().__init__(asset, settings=cfg, engine=strategy,
                          executor=shared_executor, **kwargs)
         self.live_quotes = live_quotes

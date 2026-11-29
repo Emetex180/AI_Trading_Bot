@@ -11,28 +11,32 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Iterable
+from math import isfinite
 
 from config import Settings, get_settings, model_enabled
 
 from . import model2_sessions as m2, time_utils as tu
 from .asset_manager import Asset
 from .bars import Candle, aggregate_candles
+from .model2 import Model2RiskManager
 from .signal_engine import APPROVED, MODEL_2, Signal, build_setup_id
 from .stream import BarsStream
 
-MODEL2_SIMPLE_VERSION = "2.0"
+MODEL2_SIMPLE_VERSION = "2.1"
 PURGE_TIMEFRAME = "M15"
 CISD_TIMEFRAME = "M5"
 ENTRY_TIMEFRAME = "M1"
 PRODUCTION_BLOCKERS: tuple[str, ...] = ()
 
-WAITING = "WAITING"
-WAITING_FOR_CISD = "WAITING_FOR_CISD"
-WAITING_FOR_FVG = "WAITING_FOR_FVG"
-WAITING_FOR_ENTRY = "WAITING_FOR_ENTRY"
+WAITING_FOR_LIQUIDITY = "WAITING_FOR_LIQUIDITY"
+LIQUIDITY_PURGED = "LIQUIDITY_PURGED"
+WAITING_FOR_M5_CISD = "WAITING_FOR_M5_CISD"
+M5_CISD_CONFIRMED = "M5_CISD_CONFIRMED"
+WAITING_FOR_M1_FVG = "WAITING_FOR_M1_FVG"
+WAITING_FOR_FVG_RETRACEMENT = "WAITING_FOR_FVG_RETRACEMENT"
+TRADE_EXECUTION = "TRADE_EXECUTION"
 INVALIDATED = "INVALIDATED"
-ENTRY_TRIGGERED = "ENTRY_TRIGGERED"
+EXPIRED = "EXPIRED"
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,8 @@ class SimplifiedSetup:
     purge: Candle
     purge_closed_at_utc: datetime
     destinations: tuple[SessionLiquidity, ...]
-    phase: str = WAITING_FOR_CISD
+    expires_at_utc: datetime
+    phase: str = LIQUIDITY_PURGED
     cisd: Candle | None = None
     cisd_confirmed_at_utc: datetime | None = None
     fvg: OneMinuteFVG | None = None
@@ -105,7 +110,16 @@ class SimplifiedModel2Strategy:
         self._consumed: dict[str, datetime] = {}
         self._emitted: set[str] = set()
         self._last_quote_key: tuple[datetime, float, float] | None = None
-        self._last_state = WAITING
+        self._last_state: dict[str, str] = {}
+
+        def setting(key):
+            return asset.settings_value(key, getattr(cfg, key), cfg)
+
+        self.cisd_wait = timedelta(minutes=5 * int(setting("max_cisd_candles")))
+        self.fvg_wait = timedelta(minutes=int(setting("fvg_wait_m1")))
+        self.retrace_wait = timedelta(minutes=int(setting("retrace_wait_m1")))
+        self.risk = Model2RiskManager(settings=cfg, spec=asset.spec,
+                                      min_rr=max(cfg.min_rr, float(setting("min_rr"))))
         if tu.NY_TZ is None:
             raise ValueError("Simplified Model 2 requires America/New_York timezone data")
 
@@ -121,6 +135,9 @@ class SimplifiedModel2Strategy:
             return []
         if candle.t_utc.second or candle.t_utc.microsecond:
             raise ValueError("Simplified Model 2 requires minute-aligned M1 candles")
+        if self.setup and self.m1 and candle.t_utc != self.m1[-1].t_utc + timedelta(minutes=1):
+            # Missing price history cannot prove the pending setup survived.
+            self._finish(EXPIRED)
         self.stream.add(candle)
 
         signals = self._on_closed_m1(candle)
@@ -135,37 +152,47 @@ class SimplifiedModel2Strategy:
     def feed_quote(self, *, t_utc: datetime, bid: float, ask: float) -> list[Signal]:
         if not self.enabled or not self.quote_entries:
             return []
-        if t_utc.tzinfo is not None or ask < bid or bid <= 0:
+        if t_utc.tzinfo is not None or not (isfinite(ask) and isfinite(bid) and ask >= bid > 0):
             raise ValueError("Invalid true-UTC bid/ask quote")
+        if self.m1 and t_utc < self.m1[-1].t_utc + timedelta(minutes=1):
+            return []
         key = (t_utc, float(bid), float(ask))
-        if self._last_quote_key is not None and key <= self._last_quote_key:
+        if self._last_quote_key is not None and (
+                key == self._last_quote_key or t_utc < self._last_quote_key[0]):
             return []
         self._last_quote_key = key
         setup = self.setup
-        if setup is None or setup.phase != WAITING_FOR_ENTRY or setup.fvg is None:
-            return []
-        if t_utc <= setup.fvg.formed_at_utc:
+        if setup is None or self._expired(t_utc):
             return []
         if self._pre_entry_invalidated(setup, bid=bid, ask=ask):
             return []
+        if setup.phase != WAITING_FOR_FVG_RETRACEMENT or t_utc <= setup.fvg.formed_at_utc:
+            return []
         ny = tu.utc_to_ny(t_utc)
         window = m2.session_at(ny)
-        if window is None:
+        price = ask if setup.direction == "buy" else bid
+        if window is None or not setup.fvg.lower <= price <= setup.fvg.upper:
             return []
-        contacted = (ask <= setup.fvg.entry_price if setup.direction == "buy"
-                     else bid >= setup.fvg.entry_price)
-        if not contacted:
-            return []
-        return self._enter(setup, t_utc, ny, window.key, "live_quote")
+        return self._enter(setup, t_utc, ny, window.key, "live_quote", price)
+
+    def _finish(self, state: str) -> None:
+        self.setup.phase = state
+        self._last_state = {self.setup.direction: state}
+        self.setup = None
+
+    def _expired(self, at_utc: datetime) -> bool:
+        if at_utc <= self.setup.expires_at_utc:
+            return False
+        self._finish(EXPIRED)
+        return True
 
     def states(self) -> dict[str, str]:
-        if self.setup is None:
-            return {"buy": self._last_state, "sell": self._last_state}
-        other = "sell" if self.setup.direction == "buy" else "buy"
-        return {self.setup.direction: self.setup.phase, other: WAITING}
+        return {d: self.state(d) for d in ("buy", "sell")}
 
     def state(self, direction: str) -> str:
-        return self.states().get(direction, WAITING)
+        if self.setup is not None:
+            return self.setup.phase if self.setup.direction == direction else WAITING_FOR_LIQUIDITY
+        return self._last_state.get(direction, WAITING_FOR_LIQUIDITY)
 
     @property
     def pending_setups(self) -> int:
@@ -194,33 +221,36 @@ class SimplifiedModel2Strategy:
     # ------------------------------------------------------------------
     def _on_closed_m1(self, candle: Candle) -> list[Signal]:
         setup = self.setup
-        if setup is None:
+        closed = candle.t_utc + timedelta(minutes=1)
+        if setup is None or self._expired(closed):
             return []
         if self._pre_entry_invalidated(setup, low=candle.low, high=candle.high):
             return []
-        if setup.phase == WAITING_FOR_ENTRY and setup.fvg is not None \
-                and candle.t_utc >= setup.fvg.formed_at_utc:
-            window = m2.session_at(candle.t_ny)
-            if window is not None and not self.quote_entries:
-                contacted = (candle.low <= setup.fvg.entry_price
-                             if setup.direction == "buy"
-                             else candle.high >= setup.fvg.entry_price)
-                if contacted:
-                    entered_at = candle.t_utc + timedelta(minutes=1)
-                    return self._enter(
-                        setup, entered_at, tu.utc_to_ny(entered_at),
-                        window.key, "closed_M1_OHLC_contact")
-        if setup.phase == WAITING_FOR_FVG:
+        if setup.phase == LIQUIDITY_PURGED:
+            setup.phase = WAITING_FOR_M5_CISD
+        elif setup.phase == M5_CISD_CONFIRMED:
+            setup.phase = WAITING_FOR_M1_FVG
+        if setup.phase == WAITING_FOR_M1_FVG:
             gap = self._first_post_cisd_fvg(setup)
             if gap is not None:
                 setup.fvg = gap
-                setup.phase = WAITING_FOR_ENTRY
-                self._last_state = WAITING_FOR_ENTRY
+                setup.phase = WAITING_FOR_FVG_RETRACEMENT
+                setup.expires_at_utc = gap.formed_at_utc + self.retrace_wait
+        elif setup.phase == WAITING_FOR_FVG_RETRACEMENT and not self.quote_entries:
+            gap = setup.fvg
+            if candle.t_utc >= gap.formed_at_utc and candle.low <= gap.upper and candle.high >= gap.lower:
+                window = m2.session_at(candle.t_ny)
+                ny = tu.utc_to_ny(closed)
+                if window is not None and m2.session_key_at(ny) == window.key:
+                    # Bar-only scenario: first contact from the open, never a
+                    # fill at a gap edge which the candle never traded.
+                    price = min(max(candle.open, gap.lower), gap.upper)
+                    return self._enter(setup, closed, ny, window.key, "closed_M1_OHLC_contact", price)
         return []
 
     def _on_closed_m15(self, candle: Candle) -> None:
-        as_of_ny = tu.utc_to_ny(candle.t_utc + timedelta(minutes=15))
-        levels = self._eligible_levels(as_of_ny)
+        closed_at = candle.t_utc + timedelta(minutes=15)
+        levels = self._eligible_levels(candle.t_ny)
         crossed = [level for level in levels if (
             candle.high > level.price if level.buy_side else candle.low < level.price)]
         try:
@@ -228,9 +258,11 @@ class SimplifiedModel2Strategy:
                 buy_levels = [v for v in crossed if not v.buy_side]
                 sell_levels = [v for v in crossed if v.buy_side]
                 candidates = []
-                if candle.close < candle.open and buy_levels:
+                # In this profile "down-close" names the SSL purge and
+                # "up-close" the BSL purge, not the OHLC body polarity.
+                if candle.is_bullish and buy_levels:
                     candidates.append(("buy", buy_levels))
-                if candle.close > candle.open and sell_levels:
+                if candle.is_bearish and sell_levels:
                     candidates.append(("sell", sell_levels))
                 if len(candidates) == 1:
                     direction, origins = candidates[0]
@@ -249,30 +281,26 @@ class SimplifiedModel2Strategy:
                             self.setup = SimplifiedSetup(
                                 direction, origin,
                                 tuple(sorted(v.identity for v in origins)), candle,
-                                candle.t_utc + timedelta(minutes=15), destinations)
-                            self._last_state = WAITING_FOR_CISD
+                                closed_at, destinations, closed_at + self.cisd_wait)
         finally:
-            closed_at = candle.t_utc + timedelta(minutes=15)
             for level in crossed:
                 self._consumed.setdefault(level.identity, closed_at)
 
     def _on_closed_m5(self, candle: Candle) -> None:
         setup = self.setup
-        if setup is None or setup.phase != WAITING_FOR_CISD:
+        if setup is None or setup.phase != WAITING_FOR_M5_CISD:
             return
         if candle.t_utc < setup.purge_closed_at_utc:
             return
-        if self._pre_entry_invalidated(setup, low=candle.low, high=candle.high):
-            return
-        confirmed = (
-            candle.close > candle.open and candle.close > setup.purge.open
-            if setup.direction == "buy" else
-            candle.close < candle.open and candle.close < setup.purge.open)
+        # P is the immutable purge opening. A wick strictly through it is
+        # sufficient, but the breach is known only when this later M5 closes.
+        confirmed = (candle.high > setup.purge.open if setup.direction == "buy"
+                     else candle.low < setup.purge.open)
         if confirmed:
             setup.cisd = candle
             setup.cisd_confirmed_at_utc = candle.t_utc + timedelta(minutes=5)
-            setup.phase = WAITING_FOR_FVG
-            self._last_state = WAITING_FOR_FVG
+            setup.expires_at_utc = setup.cisd_confirmed_at_utc + self.fvg_wait
+            setup.phase = M5_CISD_CONFIRMED
 
     # ------------------------------------------------------------------
     # Session liquidity
@@ -324,10 +352,10 @@ class SimplifiedModel2Strategy:
         known = setup.cisd_confirmed_at_utc
         if known is None:
             return None
-        rows = [c for c in self.m1 if c.t_utc >= known]
-        if len(rows) < 3:
+        rows = self.m1[-3:]
+        if len(rows) < 3 or rows[0].t_utc < known:
             return None
-        first, _middle, third = rows[-3:]
+        first, _middle, third = rows
         if third.t_utc != first.t_utc + timedelta(minutes=2):
             return None
         formed = third.t_utc + timedelta(minutes=1)
@@ -364,19 +392,16 @@ class SimplifiedModel2Strategy:
         if not target_prices:
             invalid = True
         if invalid:
-            self.setup = None
-            self._last_state = INVALIDATED
+            self._finish(INVALIDATED)
         return invalid
 
     def _enter(self, setup: SimplifiedSetup, at_utc: datetime, at_ny: datetime,
-               session_key: str, basis: str) -> list[Signal]:
-        entry = setup.fvg.entry_price
+               session_key: str, basis: str, entry: float) -> list[Signal]:
         targets = [v for v in setup.destinations
                    if v.identity not in self._consumed and
                    (v.price > entry if setup.direction == "buy" else v.price < entry)]
         if not targets:
-            self.setup = None
-            self._last_state = INVALIDATED
+            self._finish(INVALIDATED)
             return []
         distance = min(abs(v.price - entry) for v in targets)
         selected = [v for v in targets if abs(v.price - entry) == distance]
@@ -385,12 +410,11 @@ class SimplifiedModel2Strategy:
             self.asset.name, setup.direction, setup.purge.t_utc,
             setup.cisd.t_utc if setup.cisd else None,
             setup.fvg.first_candle_utc, model=f"MODEL_2_SIMPLE_{MODEL2_SIMPLE_VERSION}")
-        if setup_id in self._emitted:
+        decision = self.risk.approve(entry, setup.stop_price, target_price, setup.direction)
+        if not decision.approved or setup_id in self._emitted:
+            self._finish(INVALIDATED)
             return []
         self._emitted.add(setup_id)
-        risk = abs(entry - setup.stop_price)
-        reward = abs(target_price - entry)
-        rr = reward / risk if risk else 0.0
         meta = {
             "model": MODEL_2,
             "active_strategy": "SESSION_M15_PURGE_M5_CISD_M1_FVG",
@@ -400,13 +424,15 @@ class SimplifiedModel2Strategy:
             "origin_session": setup.origin.session_key,
             "origin_trading_date": setup.origin.trading_date,
             "purge_timeframe": PURGE_TIMEFRAME,
+            "liquidity_side": "SSL" if setup.direction == "buy" else "BSL",
+            "purge_candle_term": "down-close" if setup.direction == "buy" else "up-close",
             "purge_open": setup.purge.open,
             "purge_high": setup.purge.high,
             "purge_low": setup.purge.low,
             "cisd_timeframe": CISD_TIMEFRAME,
             "fvg_timeframe": ENTRY_TIMEFRAME,
             "fvg_selection": "FIRST_DIRECTIONAL_AFTER_CISD",
-            "fvg_entry": "NEAREST_EDGE_FIRST_RETRACEMENT",
+            "fvg_entry": "FIRST_IN_ZONE_RETRACEMENT",
             "stop_rule": "M15_PURGE_EXTREME",
             "target_rule": "NEAREST_UNCONSUMED_OPPOSING_SESSION_LEVEL_PRIOR_3_TRADING_DAYS",
             "target_ids": sorted(v.identity for v in selected),
@@ -426,13 +452,12 @@ class SimplifiedModel2Strategy:
             structure_extreme_price=setup.stop_price,
             structure_time_ny=setup.purge.t_ny,
             target_kind="SESSION_HIGH" if setup.direction == "buy" else "SESSION_LOW",
-            target_price=target_price, risk_points=risk,
-            reward_points=reward, setup_id=setup_id, state=ENTRY_TRIGGERED,
-            digits=int(getattr(self.asset, "digits", 0) or 0), rr=rr,
-            status=APPROVED, risk_approved=True, alert_only=True,
+            target_price=target_price, risk_points=float(decision.risk_per_trade),
+            reward_points=float(decision.reward_per_trade), setup_id=setup_id, state=TRADE_EXECUTION,
+            digits=int(getattr(self.asset, "digits", 0) or 0), rr=float(decision.rr),
+            status=APPROVED, risk_approved=decision.approved, alert_only=True,
             model=MODEL_2, model_meta=json.dumps(meta, sort_keys=True))
-        self.setup = None
-        self._last_state = ENTRY_TRIGGERED
+        self._finish(TRADE_EXECUTION)
         return [signal]
 
     def _aggregate_closed(self, minutes: int) -> Candle | None:
