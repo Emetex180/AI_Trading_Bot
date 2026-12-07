@@ -71,6 +71,11 @@ def observe_peak(repo, account) -> float:
     return row.peak_equity
 
 
+def observed_drawdown(repo, account) -> float:
+    """Distance from the persisted peak using this verified account sample."""
+    return _number(observe_peak(repo, account) - _number(account.equity))
+
+
 def realized_losses(broker, day: datetime, week: datetime, now: datetime,
                     *, include_week: bool) -> tuple[float, float]:
     """Net booked trading losses (including execution costs, not cash transfers)."""
@@ -146,9 +151,10 @@ def projected_exposure(broker, positions, orders, *, direction, symbol, lots, en
 
 
 def evaluate_limits(limits: dict, repo, broker, signal, *, symbol: str, lots: float,
-                    entry: float, sl: float, now: datetime) -> tuple[list[LimitBreach], str | None]:
-    """Evaluate configured limits from fresh broker facts and durable reservations."""
+                    entry: float, sl: float, now: datetime) -> tuple[list[LimitBreach], str | None, tuple]:
+    """Evaluate configured limits and retain the broker book used for capacity."""
     breaches: list[LimitBreach] = []
+    positions: tuple = ()
     if tu.NY_TZ is None and any(limits[name] is not None for name in
                                  ("daily_loss", "weekly_loss", "trades_per_model")):
         raise RiskUnavailable("America/New_York timezone data unavailable")
@@ -169,13 +175,13 @@ def evaluate_limits(limits: dict, repo, broker, signal, *, symbol: str, lots: fl
             check("daily_loss", daily)
             check("weekly_loss", weekly)
         if limits["drawdown"] is not None:
-            check("drawdown", observe_peak(repo, account) - _number(account.equity))
+            check("drawdown", observed_drawdown(repo, account))
         if limits["open_positions"] is not None or limits["concurrent_exposure"] is not None:
             # Read working orders first so a fill between reads is counted at
             # least once, possibly twice. Budget one slot for this candidate even
             # in netting mode; do not assume it will reduce an existing position.
             orders = broker.working_orders()
-            positions = broker.open_positions()
+            positions = tuple(broker.open_positions())
             check("open_positions", len(positions) + len(orders) + 1, projected=True)
             if limits["concurrent_exposure"] is not None:
                 check("concurrent_exposure", projected_exposure(
@@ -184,4 +190,4 @@ def evaluate_limits(limits: dict, repo, broker, signal, *, symbol: str, lots: fl
 
     if limits["trades_per_model"] is not None:
         check("trades_per_model", repo.model_submissions_since(signal.model, day))
-    return breaches, key
+    return breaches, key, positions

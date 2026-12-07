@@ -53,7 +53,7 @@ from . import time_utils as tu
 from .execution_trace import ACCEPTED_RETCODES, FILL_RETCODES, ExecutionTrace, observed_positive
 from .mt5_client import BOT_ORDER_MAGIC, MT5Client, MT5Error, broker_ticket
 from .risk_limits import (ACCOUNT_LIMITS, RiskUnavailable, account_key, configured_limits,
-                          evaluate_limits, ny_period_starts, validate_limits)
+                          evaluate_limits, ny_period_starts, observed_drawdown, validate_limits)
 from .risk_manager import RiskManager
 from .signal_engine import Signal
 from .symbol_spec import (FILLING_FOK, FILLING_IOC, FILLING_RETURN, SymbolSpec,
@@ -87,6 +87,8 @@ class _RiskReservation:
     account_key: str | None
     claim: str | None
     broker_reference: str | None
+    drawdown_limit: float | None = None
+    positions_before: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -240,7 +242,8 @@ class Executor:
                                 if trace is not None:
                                     self._trace_dispatch(repo, trace, reference, call,
                                                          submitted, response, code, order, deal)
-                            if state is not None and self._capacity_settled(reservation, response):
+                            if state is not None and self._capacity_settled(
+                                    reservation, response, symbol=symbol, direction=signal.direction, lots=lots):
                                 repo.clear_risk_claim(state)
                         else:
                             # This request never entered the MT5 call.
@@ -300,7 +303,7 @@ class Executor:
                 # a second session or runs from the Flask request thread.
                 broker = self.risk_client or MT5Client(self.settings)
             checked_at = tu.now_utc()
-            breaches, key = evaluate_limits(limits, repo, broker, signal, symbol=symbol,
+            breaches, key, positions = evaluate_limits(limits, repo, broker, signal, symbol=symbol,
                 lots=lots, entry=self._broker_price(signal.entry), sl=self._broker_price(signal.sl),
                 now=checked_at)
             claim = reference = None
@@ -326,24 +329,31 @@ class Executor:
         if breaches:
             codes = ",".join(item.limit for item in breaches)
             raise _OrderBlocked(f"risk_limit:{codes}", "; ".join(item.detail for item in breaches))
-        return _RiskReservation(checked_at, broker, key, claim, reference)
+        return _RiskReservation(checked_at, broker, key, claim, reference,
+                                drawdown_limit=limits["drawdown"], positions_before=positions)
 
     def _recheck(self, repo, signal, reservation) -> _OrderBlocked | None:
+        limit = reservation.drawdown_limit
         try:
+            account = None
             if reservation.broker is not None:
-                if account_key(reservation.broker.account_info()) != reservation.account_key:
+                account = reservation.broker.account_info()
+                if account_key(account) != reservation.account_key:
                     return _OrderBlocked("risk_state_unavailable", "Broker account changed")
             now = tu.now_utc()
             age = (now - reservation.checked_at).total_seconds()
             if (not 0 <= age <= MAX_RISK_DECISION_AGE_SECONDS
                     or ny_period_starts(now) != ny_period_starts(reservation.checked_at)):
                 return _OrderBlocked("risk_state_unavailable", "Risk decision expired before dispatch")
+            drawdown = observed_drawdown(repo, account) if limit is not None else None
         except Exception as exc:
             return _OrderBlocked("risk_state_unavailable", f"Account verification failed ({type(exc).__name__})")
         if not reservation.claim and repo.risk_claims():
             return _OrderBlocked("risk_submission_unverified", "Outstanding broker capacity claim")
         if reason := self._submission_block(repo, signal):
             return _OrderBlocked(reason)
+        if drawdown is not None and drawdown >= limit:
+            return _OrderBlocked("risk_limit:drawdown", f"drawdown={drawdown:.8g}, limit={limit:.8g}")
         return None
 
     @staticmethod
@@ -417,19 +427,26 @@ class Executor:
         return self._result(signal, symbol, lots, EXECUTION_SENT, "", now), response, call
 
     @staticmethod
-    def _capacity_settled(reservation, response) -> bool:
+    def _capacity_settled(reservation, response, *, symbol: str, direction: str, lots: float) -> bool:
         code = getattr(response, "retcode", None)
+        if type(code) is not int:
+            return False
+        deal = getattr(response, "deal", None)
         if code in _NO_FILL_RETCODES:
-            return True
+            # A nonzero deal contradicts a no-fill code. Keep the claim even
+            # if that ticket cannot yet be verified in broker history.
+            return deal is None or (type(deal) is int and deal == 0)
         if code != 10009:
             return False
-        order, deal = getattr(response, "order", None), getattr(response, "deal", None)
-        if type(order) is not int or type(deal) is not int or min(order, deal) <= 0:
+        order = getattr(response, "order", None)
+        if broker_ticket(order) is None or broker_ticket(deal) is None:
             return False
         try:
             broker = reservation.broker
             return (account_key(broker.account_info()) == reservation.account_key
-                    and broker.submission_in_capacity_view(order, deal)
+                    and broker.submission_in_capacity_view(
+                        order, deal, symbol=symbol, direction=direction, lots=lots,
+                        positions_before=reservation.positions_before)
                     and account_key(broker.account_info()) == reservation.account_key)
         except Exception:
             return False

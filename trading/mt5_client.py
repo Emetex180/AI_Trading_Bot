@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any
 
 from config import Settings
 
 from . import time_utils as tu
 from .symbol_resolver import resolve
+from .symbol_spec import valid_lot_size
 
 try:  # pragma: no cover - importable only where the package is installed
     import MetaTrader5 as _mt5  # type: ignore
@@ -192,29 +194,69 @@ class MT5Client:
     def deals_for_position(self, identifier: str) -> tuple:
         return self._account_rows("history_deals_get", position=int(identifier))
 
-    def submission_in_capacity_view(self, order: int, deal: int) -> bool:
-        """A completed fill has reached the terminal's open-position view.
+    def submission_in_capacity_view(self, order: int, deal: int, *, symbol: str,
+                                    direction: str, lots: float, positions_before: tuple) -> bool:
+        """Require the whole requested volume before releasing reserved capacity.
 
-        MT5 filters history by *order* ticket. Positions join to the deal by
-        stable position identifier, not by order/deal/position ticket. A
-        netting increase can match an older position, so require its update
-        to be at least as recent as the deal. An observed exit can remove it.
-        None of these checks change a trade's status or manufacture a position.
+        MT5 filters history by *order* ticket. A DONE reply can be visible before
+        all its deals or position updates are. Join every unique, matching fill
+        by the stable position identifier, not by the position's current ticket.
         """
-        fills = self._account_rows("history_deals_get", ticket=order)
-        if not any(d.ticket == deal and d.order == order for d in fills):
+        order_key, deal_key = broker_ticket(order), broker_ticket(deal)
+        side = {"buy": 0, "sell": 1}.get(direction)
+        if order_key is None or deal_key is None or side is None or not symbol or not valid_lot_size(lots):
             return False
-        positions = {p.identifier: p for p in self.open_positions()}
+        fills = self._account_rows("history_deals_get", ticket=order)
+        seen = set()
+        total = Fraction(0)
+        by_position: dict[int, list] = {}
         for fill in fills:
-            if (fill.order != order or fill.type not in (0, 1) or fill.entry not in (0, 1, 2, 3)
-                    or not fill.position_id or not fill.time_msc):
+            ticket = broker_ticket(getattr(fill, "ticket", None))
+            volume = getattr(fill, "volume", None)
+            stamp = getattr(fill, "time_msc", None)
+            entry, fill_side = getattr(fill, "entry", None), getattr(fill, "type", None)
+            if (ticket is None or ticket in seen or broker_ticket(getattr(fill, "order", None)) != order_key
+                    or getattr(fill, "symbol", None) != symbol or type(fill_side) is not int or fill_side != side
+                    or type(entry) is not int or entry not in (0, 1, 2, 3)
+                    or broker_ticket(getattr(fill, "position_id", None)) is None
+                    or type(stamp) is not int or stamp <= 0 or not valid_lot_size(volume)):
                 return False
-            position = positions.get(fill.position_id)
+            seen.add(ticket)
+            total += Fraction(str(volume))
+            by_position.setdefault(fill.position_id, []).append(fill)
+        if deal_key not in seen or total != Fraction(str(lots)):
+            return False
+
+        def signed_lots(position):
+            volume, kind = getattr(position, "volume", None), getattr(position, "type", None)
+            if not valid_lot_size(volume) or type(kind) is not int or kind not in (0, 1):
+                return None
+            return Fraction(str(volume)) * (1 if kind == 0 else -1)
+
+        positions = {p.identifier: p for p in self.open_positions()}
+        for identifier, matched in by_position.items():
+            position = positions.get(identifier)
             if position is None:
-                if fill.entry not in (1, 3):  # OUT / OUT_BY can fully close a position.
+                if any(fill.entry not in (1, 3) for fill in matched):  # OUT / OUT_BY can fully close a position.
                     return False
-            elif position.time_update_msc < fill.time_msc:
+                continue
+            stamp = max(fill.time_msc for fill in matched)
+            updated = getattr(position, "time_update_msc", None)
+            current = signed_lots(position)
+            opening_lots = sum(Fraction(str(fill.volume)) for fill in matched if fill.entry == 0)
+            if (getattr(position, "symbol", None) != symbol or type(updated) is not int
+                    or updated < stamp or current is None or abs(current) < opening_lots):
                 return False
+            if len(matched) > 1 and updated == stamp:
+                # A split's first update can share the last fill's millisecond.
+                # Compare the signed change, not just the time or gross volume.
+                before = [p for p in positions_before if getattr(p, "identifier", None) == identifier]
+                if len(before) > 1 or (before and getattr(before[0], "symbol", None) != symbol):
+                    return False
+                prior = signed_lots(before[0]) if before else Fraction(0)
+                executed = sum(Fraction(str(fill.volume)) for fill in matched)
+                if prior is None or current != prior + (executed if side == 0 else -executed):
+                    return False
         return True
 
     def profit_at_price(self, direction: str, symbol: str, volume: float,

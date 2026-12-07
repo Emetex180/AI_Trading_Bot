@@ -46,8 +46,10 @@ class Broker:
     def trade_deals(self, start, end):
         return tuple(d for d in self.deals if start <= tu.utc_epoch_to_naive(d.time) <= end)
 
-    def submission_in_capacity_view(self, order, deal):
-        return (order, deal) == (101, 102) and self.deal_visible
+    def submission_in_capacity_view(self, order, deal, *, symbol, direction, lots, positions_before):
+        return ((order, deal) == (101, 102) and self.deal_visible
+                and symbol == "TEST" and direction in ("buy", "sell") and lots > 0
+                and positions_before == tuple(self.positions))
 
     def symbol_tick(self, _symbol):
         return {"bid": 100, "ask": 100, "time_utc": tu.now_utc()}
@@ -417,15 +419,17 @@ def test_mt5_error_is_distinct_from_empty_data(risk_store, monkeypatch, method, 
 @pytest.mark.parametrize("entry,updated,verified", [(0, None, False), (0, 4999, False),
                                                    (0, 5000, True), (1, None, True)])
 def test_broker_capacity_uses_position_identifier_and_update_time(monkeypatch, entry, updated, verified):
-    fill = Row(ticket=17, order=53, position_id=97, time_msc=5000, entry=entry, type=0)
-    position = Row(identifier=97, ticket=111, time_update_msc=updated)
+    fill = Row(ticket=17, order=53, position_id=97, time_msc=5000, entry=entry, type=0,
+               symbol="TEST", volume=0.3)
+    position = Row(identifier=97, ticket=111, time_update_msc=updated, symbol="TEST", volume=0.3, type=0)
     calls = []
     monkeypatch.setattr(mt5_client, "_mt5", Row(
         terminal_info=lambda: Row(connected=True),
         history_deals_get=lambda **kwargs: calls.append(kwargs) or (fill,),
         positions_get=lambda: (position,) if updated is not None else ()))
     terminal = mt5_client.MT5Client(_settings_for_execution())
-    assert terminal.submission_in_capacity_view(53, 17) is verified
+    assert terminal.submission_in_capacity_view(53, 17, symbol="TEST", direction="buy", lots=0.3,
+                                                positions_before=()) is verified
     assert calls == [{"ticket": 53}]
 
 

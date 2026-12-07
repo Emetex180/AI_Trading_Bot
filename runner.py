@@ -1653,6 +1653,30 @@ class JobManager:
     # ------------------------------------------------------------------ #
     # Account snapshot (read-only)
     # ------------------------------------------------------------------ #
+    def _account_refresh_owner_refusal(self) -> tuple[str, str] | None:
+        """A stale publication is not evidence that the terminal was released."""
+        lease = self.engine_lease()
+        if lease.get("readable") is False:
+            return ("engine_state_unavailable",
+                    "Cannot verify terminal ownership — account refresh not started.")
+        if lease.get("mine") or not (lease.get("alive") or lease.get("state") in (
+                LIVE_STARTING, LIVE_RUNNING, LIVE_STOPPING)):
+            return None
+        if not lease.get("alive"):
+            pid = lease.get("pid")
+            if type(pid) is int and 0 < pid < 2**32:
+                try:
+                    # Reuse the CLI's cautious same-host process check. Access
+                    # denied, missing PID, or a failed check cannot prove exit.
+                    from run import _pid_is_running
+
+                    if _pid_is_running(pid) is False:
+                        return None
+                except Exception:
+                    pass
+        return ("engine_elsewhere",
+                "A separate scanner may still own MT5 — account refresh not started.")
+
     def request_account_refresh(self) -> dict[str, Any]:
         """Read balance / equity / free margin from the terminal, once.
 
@@ -1665,14 +1689,10 @@ class JobManager:
         dashboard already holds a fresher figure than this route could fetch.
         """
         if not self.is_live_running():
-            lease = self.engine_lease()
-            if lease.get("readable") is False:
-                return {"ok": False, "reason": "engine_state_unavailable",
-                        "message": "Cannot verify terminal ownership — account refresh not started.",
-                        "account": self.account_state()}
-            if lease.get("alive") and not lease.get("mine"):
-                return {"ok": False, "reason": "engine_elsewhere",
-                        "message": "The separate scanner owns MT5 — account refresh not started.",
+            refusal = self._account_refresh_owner_refusal()
+            if refusal is not None:
+                reason, message = refusal
+                return {"ok": False, "reason": reason, "message": message,
                         "account": self.account_state()}
         with self._state_lock:
             if self.is_live_running():
@@ -1717,6 +1737,10 @@ class JobManager:
         summary = None
         trade_allowed = None
         try:
+            # An owner can be published between scheduling and the worker's run.
+            refusal = self._account_refresh_owner_refusal()
+            if refusal is not None:
+                raise RuntimeError(refusal[1])
             with self._mt5_session() as (client, _market):
                 summary = client.account_info()
                 if summary is None:

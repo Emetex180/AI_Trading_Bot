@@ -1,8 +1,8 @@
 # Phase 1 — Reliability, execution integrity and risk review
 
-> **Not approved for trading-enabled validation or deployment.** All four high-priority findings from the [Phase 1 review](PHASE_1_REVIEW.md#high-priority--blockers-all-open) remain open. Passing offline tests do not clear those blockers.
+> **Not approved for trading-enabled validation or deployment.** The [four high-priority fixes](PHASE_1_REVIEW.md#high-priority--findings-and-fixes) passed focused offline testing and await review. Other findings remain open; offline tests do not constitute permission to trade.
 
-This report covers Tasks 1–7 against the original eight objectives. It records the implementation and offline results on the Task 7 working tree, not a deployment approval. Phase 2 has not started.
+This report covers Tasks 1–7 against the original eight objectives and records the subsequent high-priority fixes separately. It records offline evidence, not a deployment approval. Phase 2 has not started.
 
 ## Initial audit and reused components
 
@@ -42,6 +42,14 @@ The final Task 7 run collected **2,508 cases**: 213 more than the 2,295-test bas
 The isolated `phase-1-reliability` branch, without the unrelated research changes, separately passed **574 selected offline tests**, with the manual MT5 diagnostic intentionally skipped. Python and JavaScript syntax and staged whitespace checks also passed. This was a pre-commit check, not a new full-suite run or approval to trade.
 
 The guarded run targets the whole application `tests/` directory, not copies under research archives. It uses a temporary SQLite database, a fake MT5 module, blocked socket connections, and no engine autostart. The repo's full strategy tests are included; mock broker results do not certify actual broker execution. Desktop and mobile console rendering were separately inspected offline using synthetic data in Task 5. A separate **passed** upgrade drill applied `ensure_schema()` twice to the checked-in baseline schema seeded with synthetic signal, live trade, paper trade, event and engine-state rows; all original columns and row values were preserved and no broker records were backfilled.
+
+## High-priority follow-up in the isolated worktree
+
+The four fixes address contradictory replies, premature capacity release on split fills, drawdown on the final account read, and account refresh during an expired scanner lease. The [review](PHASE_1_REVIEW.md#high-priority--findings-and-fixes) preserves each original finding and links to its fix. This follow-up adds no schema change and leaves the eight medium and one low finding open.
+
+The revised patch passed **210 focused offline tests**, including [25 new mocked cases](../tests/test_phase1_high_findings.py). The guarded full `tests/` run on the isolated worktree exited 1: **2,329 passed, 45 failed, 83 setup errors, and 37 skipped**, with three pre-existing warnings, in 343.31 seconds. Of the skips, 36 required an absent September historical dataset; one was the intentionally disabled manual MT5 diagnostic.
+
+All failures and errors came from five Model 2 research test modules (`test_model2_historical_preparation.py`, `test_model2_mt5_export.py`, `test_model2_stage2.py`, `test_model2_stage4_contract_schedule.py`, and `test_model2_stage4_replay.py`). Their research documents, historical data, or raw export helpers are not present in the published Phase 1 tree. Rerunning those five modules with the same offline guard on a clean archive of `8166ba1` reproduced all 128 failing or errored test IDs with the same failure/error classification. No unrelated research, data, or tests were changed to make the suite pass. These results are separate from the original Task 7 working-tree run and the published branch's selected pre-commit checks.
 
 ## Files and schema
 

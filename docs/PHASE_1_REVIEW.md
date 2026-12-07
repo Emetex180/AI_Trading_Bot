@@ -1,17 +1,19 @@
-# Phase 1 review — changes required
+# Phase 1 review — high-priority remediation
 
-**Phase 1 is not approved for trading-enabled validation, including on demo, or for deployment.** All four high-priority findings below remain open. This branch preserves the Tasks 1–7 implementation and review evidence; it does not remediate the findings, authorize live testing, or start Phase 2.
+**Phase 1 is not approved for trading-enabled validation, including on demo, or for deployment.** This revision addresses H1–H4 and adds mocked regressions. The table preserves the original findings at `8166ba1` alongside the fixes. The other findings remain open and Phase 2 has not started.
 
 The read-only review covered the Phase 1 files, not the unrelated research work. The earlier [Task 7 regression](PHASE_1_COMPLETION.md#task-7-finding-and-verification) reported 2,507 passes and one intentionally skipped live diagnostic on the original working tree. That offline result is not a sign-off on the scenarios below. No live terminal checks or orders were used in the review.
 
-## High priority — blockers (all open)
+## High priority — findings and fixes
 
-| ID | Finding | Impact |
+| ID | Original finding at `8166ba1` | Fix |
 | --- | --- | --- |
-| H1 | [Contradictory rejection clears reserved capacity](../trading/executor.py#L422) | A no-fill retcode releases the capacity reservation even when the reply carries a nonzero deal ticket. The journal correctly treats that outcome as uncertain. A later dispatch can proceed before the possible fill is visible in the account book. |
-| H2 | [Split fill can release capacity early](../trading/mt5_client.py#L205) | A `DONE` reply can clear the hold after only the returned deal and its associated position update are visible. The check does not establish that all executed volume is reflected, so a later dispatch can exceed a position or exposure cap. |
-| H3 | [Dispatch does not enforce drawdown against its final account read](../trading/executor.py#L334) | The final read verifies identity but ignores the equity it just received. For example, a reservation at $1,000 can still dispatch when final equity is $850 and the cap is $100 below the $1,000 peak. |
-| H4 | [Expired scanner lease can allow a second MT5 connection](../runner.py#L1673) | A slow reconciliation pass can outlast its heartbeat lease while it still owns MT5. A separate console can then start an account refresh and disconnect the scanner. An expired heartbeat is not proof that the terminal is free. |
+| H1 | A no-fill retcode cleared the capacity reservation even with a nonzero deal ticket. The journal correctly marked the reply uncertain, but a later order could proceed before the possible fill was visible. | [Capacity settlement](../trading/executor.py#L430) retains the durable hold when a rejection carries a deal ticket. A regression verifies the hold survives restart and prevents a second dispatch. |
+| H2 | A `DONE` reply could clear the hold after only the returned deal and its position update were visible. A later order could exceed the position or exposure cap. | [Capacity verification](../trading/mt5_client.py#L197) requires distinct fills matching the exact order, symbol and side, with volumes totaling the submitted amount. Affected positions must reflect the fills. When a timestamp cannot distinguish split legs, the current position must also match the full signed change from the pre-dispatch book. |
+| H3 | The final account read verified identity but ignored the equity it received. For example, a reservation at $1,000 could still dispatch at $850 with a $100 drawdown cap. | [The pre-dispatch check](../trading/executor.py#L335) applies the configured cap to the final account read. It records valid new highs and blocks at the cap or if the final equity is unverifiable. |
+| H4 | Slow reconciliation could outlast its heartbeat lease while still owning MT5. A console account refresh could then connect separately and disconnect the scanner. | [Account refresh](../runner.py#L1656) checks ownership both when scheduling and before connecting. An expired heartbeat does not release an active foreign owner; the refresh needs a recorded release or verified process exit. |
+
+The [25 new mocked cases](../tests/test_phase1_high_findings.py) cover the four original findings and correct settlement of split fills, including positions that increase or reverse. **210 focused offline tests passed.** The [full offline run](PHASE_1_COMPLETION.md#high-priority-follow-up-in-the-isolated-worktree) ended with **2,329 passed, 45 failed, 83 setup errors, and 37 skipped**. A clean copy of `8166ba1` reproduced exactly the same 128 failing or errored research test cases. No new failure or setup error was observed, but the full suite did not pass.
 
 ## Medium priority — open
 
@@ -32,4 +34,4 @@ The read-only review covered the Phase 1 files, not the unrelated research work.
 
 ## Required before approval
 
-Resolve H1–H4, add isolated mocked regressions for each, and rerun the full offline suite. Reassess the other open findings and obtain separate approval before any trading-enabled validation. Keep deployment and Phase 2 on hold.
+Review the H1–H4 changes and their full offline results. Reassess the other open findings and obtain separate approval before any trading-enabled validation. Keep deployment and Phase 2 on hold.
