@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 # MT5 filling-mode constants (mirrored so this module imports without the
@@ -41,14 +42,24 @@ FILLING_NAMES = {
 }
 
 
+def valid_lot_size(value: Any) -> bool:
+    """A positive, finite number that can be sent unchanged as an MT5 float."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and number > 0 and number == value
+
+
 @dataclass(frozen=True)
 class SymbolSpec:
     """What MT5 reports about one tradable symbol.
 
-    Zero on ``volume_min``/``volume_step``/``volume_max`` means *unknown*: the
-    broker did not report it (or we are offline), so rounding and clamping are
-    skipped rather than applied against a guessed default. Silently clamping an
-    order to an invented minimum would be worse than sending what was asked for.
+    Zero on ``volume_min``/``volume_step``/``volume_max`` means *unknown*.
+    The sizer can still estimate lots for offline use, but live execution
+    requires usable broker limits. Registry fallbacks are not broker evidence.
     """
 
     symbol: str
@@ -60,6 +71,7 @@ class SymbolSpec:
     tick_size: float = 0.0
     tick_value: float = 0.0
     filling_mode: int | None = None
+    volume_from_registry: bool = False
 
     # ------------------------------------------------------------------ #
     # Constructors
@@ -75,9 +87,12 @@ class SymbolSpec:
         data = info or {}
 
         def num(key: str, default: float = 0.0) -> float:
+            raw = data.get(key)
+            if type(raw) is bool:
+                return default
             try:
-                value = float(data.get(key))
-            except (TypeError, ValueError):
+                value = float(raw)
+            except (OverflowError, TypeError, ValueError):
                 return default
             return value if math.isfinite(value) else default
 
@@ -125,7 +140,31 @@ class SymbolSpec:
             volume_step=num("volume_step", 0.0),
             volume_max=num("volume_max", 0.0),
             digits=int(num("digits", 0)),
+            volume_from_registry=True,
         )
+
+    def order_volume_rejection(self, symbol: str, lots: float) -> str | None:
+        """Validate, but never change, the amount that would be sent to MT5."""
+        if self.symbol != symbol:
+            return "broker_volume_symbol_mismatch"
+        limits = (self.volume_min, self.volume_max, self.volume_step)
+        if self.volume_from_registry or not all(map(valid_lot_size, limits)):
+            return "broker_volume_limits_unavailable"
+        minimum, maximum, step = (Fraction(str(value)) for value in limits)
+        if math.ceil(minimum / step) > math.floor(maximum / step):
+            return "broker_volume_limits_invalid"
+        if not valid_lot_size(lots):
+            return "invalid_lot_size"
+        # MT5 volumes are multiples of volume_step from zero. Use their
+        # decimal representations, not a float remainder or an epsilon.
+        volume = Fraction(str(float(lots)))
+        if volume < minimum:
+            return "volume_below_min"
+        if volume > maximum:
+            return "volume_above_max"
+        if volume % step:
+            return "volume_off_step"
+        return None
 
     # ------------------------------------------------------------------ #
     # Sizing support
@@ -162,16 +201,27 @@ class SymbolSpec:
         ``RISK_PERCENT``, which is the one thing this module exists to prevent.
         """
         value = float(lots)
-        if value <= 0:
+        if not valid_lot_size(value):
             return 0.0
-        if self.volume_step > 0:
+        step = Fraction(str(self.volume_step)) if valid_lot_size(self.volume_step) else None
+        if valid_lot_size(self.volume_min):
+            # The float snap below compensates for representation noise. It
+            # must not make a genuinely undersized risk budget tradable.
+            minimum = Fraction(str(self.volume_min))
+            if step is not None:
+                minimum = math.ceil(minimum / step) * step
+            if Fraction(str(value)) < minimum:
+                return 0.0
+        if step is not None:
             steps = math.floor(value / self.volume_step + 1e-9)
-            value = steps * self.volume_step
+            value = float(steps * step)
         if self.volume_min > 0 and value < self.volume_min:
             return 0.0
         if self.volume_max > 0 and value > self.volume_max:
             value = self.volume_max
-        return round(value, 8)
+        # A second fixed-precision round can increase a valid size on a fine
+        # step. Preserve the step's precision when one was supplied.
+        return value if step is not None else round(value, 8)
 
     def round_price(self, price: float) -> float:
         """Round a price to the symbol's digit precision (no-op when unknown)."""

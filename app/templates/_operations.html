@@ -1,0 +1,170 @@
+{# Admin-only, rendered for first paint and refreshed as a read-only fragment. #}
+
+{% macro chip(state) -%}
+  <span class="pill tone-{{ state.tone }}"><span class="dot" aria-hidden="true"></span>{{ state.label }}</span>
+{%- endmacro %}
+
+{% macro observation(state) -%}
+  {% if state.detail %}<p class="small text-muted operator-detail">{{ state.detail }}</p>{% endif %}
+  {% if state.at %}<p class="small text-muted mono operator-detail">{{ state.at | ny }} NY</p>{% endif %}
+{%- endmacro %}
+
+{% macro preview(rows, limit) -%}
+  <span class="badge tone-secondary">{% if rows is none %}Unavailable{% elif rows | length > limit %}{{ limit }}+{% else %}{{ rows | length }}{% endif %}</span>
+{%- endmacro %}
+
+{% macro execution_table(rows, unavailable, vacant, limit) -%}
+  {% if rows is none %}
+    <p class="small text-muted">{{ unavailable }}</p>
+  {% elif not rows %}
+    <p class="small text-muted">{{ vacant }}</p>
+  {% else %}
+    <div class="table-responsive" tabindex="0" role="region" aria-label="Execution records">
+      <table class="table table-hover">
+        <thead><tr><th scope="col">Observed (NY)</th><th scope="col">Signal</th>
+          <th scope="col">Model · asset</th><th scope="col">Side</th><th scope="col">Evidence</th></tr></thead>
+        <tbody>
+          {% for event in rows[:limit] %}
+          <tr>
+            <td class="mono">{{ event.at | ny }}</td>
+            <td>{% if event.signal_id is not none %}<a href="{{ url_for('signal_detail', signal_id=event.signal_id) }}">#{{ event.signal_id }}</a>{% else %}—{% endif %}</td>
+            <td>{{ event.model }} · {{ event.asset }}</td><td>{{ event.direction | upper }}</td>
+            <td class="operator-evidence"><span class="fw-semibold">{{ event.label }}</span>
+              {% if event.reason %}<br><span class="small text-muted">{{ event.reason }}</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if rows | length > limit %}<p class="small text-muted">Showing the {{ limit }} most recent records.</p>{% endif %}
+  {% endif %}
+{%- endmacro %}
+
+{% set ops = operations %}
+{% set limit = ops.row_limit %}
+<dl class="meta-grid operator-summary">
+  <div>
+    <dt>Emergency stop</dt>
+    <dd>{{ chip(ops.risk.status) }}{{ observation(ops.risk.status) }}</dd>
+  </div>
+  <div>
+    <dt>Scanner</dt>
+    <dd>{{ chip(ops.scanner) }}{{ observation(ops.scanner) }}</dd>
+  </div>
+  <div>
+    <dt>MT5 connection</dt>
+    <dd>{{ chip(ops.mt5) }}{{ observation(ops.mt5) }}</dd>
+  </div>
+  <div>
+    <dt>Database</dt>
+    <dd>{{ chip(ops.database) }}{{ observation(ops.database) }}
+      <p class="small text-muted operator-detail">Last scanner heartbeat written: {{ (ops.heartbeat | ny) ~ ' NY' if ops.heartbeat else 'not observed' }}</p></dd>
+  </div>
+  <div>
+    <dt>Model health</dt>
+    <dd>{{ ops.operational }} of {{ ops.models | length }} verified operational
+      <p class="small text-muted operator-detail">Requires a recent completed scan, not just a heartbeat.</p></dd>
+  </div>
+</dl>
+
+<details class="operator-detail-group" id="ops-risk">
+  <summary id="ops-risk-summary">Risk limits &amp; recent breaches</summary>
+  <p class="small text-muted">{{ ops.risk.source }}. Limits are evaluated at execution time; this is not a pre-trade approval.</p>
+  {% if ops.risk.holds is none %}
+    <p class="small text-muted">Submission capacity holds could not be read.</p>
+  {% elif ops.risk.holds %}
+    <p class="small"><strong>{{ ops.risk.holds }} submission capacity hold(s).</strong> Submissions are blocked on the affected accounts pending review.</p>
+  {% endif %}
+  {% if ops.risk.limits is none %}
+    <p>Configured limits are invalid or unavailable.</p>
+  {% else %}
+    <div class="table-responsive" tabindex="0" role="region" aria-label="Configured risk limits">
+      <table class="table">
+        <thead><tr><th scope="col">Limit</th><th scope="col">Configured cap</th><th scope="col">Basis</th></tr></thead>
+        <tbody>{% for label, cap, unit in ops.risk.limits %}
+          <tr><th scope="row">{{ label }}</th><td class="mono">{{ cap if cap is not none else 'Not configured' }}</td><td>{{ unit }}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  {% endif %}
+  <h3 class="fs-6 mt-3">Observed breaches</h3>
+  {% if ops.risk.breaches is none %}
+    <p class="small text-muted">Risk event history unavailable.</p>
+  {% elif ops.risk.breaches %}
+    <ul class="list-unstyled small">
+      {% for breach in ops.risk.breaches %}
+        <li class="operator-evidence"><span class="mono text-muted">{{ breach.at | ny }} NY</span> · {{ breach.message }}</li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="small text-muted">No limit breach recorded in the latest 20 risk events.</p>
+  {% endif %}
+</details>
+
+<details class="operator-detail-group" id="ops-models">
+  <summary id="ops-models-summary">Individual model health</summary>
+  <div class="table-responsive" tabindex="0" role="region" aria-label="Model health details">
+    <table class="table">
+      <thead><tr><th scope="col">Model</th><th scope="col">State</th><th scope="col">Loaded / expected assets</th><th scope="col">Evidence</th></tr></thead>
+      <tbody>{% for model in ops.models %}
+        <tr><th scope="row">{{ model.model }}</th><td>{{ chip(model) }}</td><td class="mono">{{ model.coverage }}</td>
+          <td class="operator-evidence">{{ model.detail or '—' }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</details>
+
+<details class="operator-detail-group" id="ops-pending">
+  <summary id="ops-pending-summary">Pending execution requests {{ preview(ops.pending, limit) }}</summary>
+  <p class="small text-muted">Unresolved order attempts from the execution journal, not a retry queue. Acceptance does not confirm a position.</p>
+  {{ execution_table(ops.pending, 'The pending execution list could not be read.', 'No unresolved order attempts in the execution journal.', limit) }}
+</details>
+
+<details class="operator-detail-group" id="ops-positions">
+  <summary id="ops-positions-summary">Broker-confirmed positions {{ chip(ops.broker) }}</summary>
+  {{ observation(ops.broker) }}
+  {% if ops.positions is not none %}
+    <p class="small text-muted">Broker account snapshot, not signal or paper positions. A netted position can contain exposure from more than one trade.</p>
+    {% if ops.positions %}
+      <div class="table-responsive" tabindex="0" role="region" aria-label="Broker positions at last verified sample">
+        <table class="table table-hover">
+          <thead><tr><th scope="col">Symbol</th><th scope="col">Side</th><th scope="col">Lots</th><th scope="col">Position ID</th><th scope="col">Broker ticket</th></tr></thead>
+          <tbody>{% for position in ops.positions[:limit] %}
+            <tr><th scope="row">{{ position.symbol }}</th><td>{{ position.direction | upper }}</td>
+              <td class="mono">{{ position.volume }}</td><td class="mono">{{ position.identifier }}</td><td class="mono">{{ position.ticket }}</td></tr>
+          {% endfor %}</tbody>
+        </table>
+      </div>
+      {% if ops.positions | length > limit %}<p class="small text-muted">Showing {{ limit }} positions from the snapshot.</p>{% endif %}
+    {% else %}
+      <p class="small text-muted">No open positions at the last verified broker check.</p>
+    {% endif %}
+  {% endif %}
+</details>
+
+<details class="operator-detail-group" id="ops-discrepancies">
+  <summary id="ops-discrepancies-summary">Reconciliation discrepancies {{ preview(ops.issues, limit) }}</summary>
+  <p class="small text-muted">Last recorded issues for the observed account and unlinked local trades. A missing or unavailable snapshot does not prove an issue resolved.</p>
+  {% if ops.issues is none %}
+    <p class="small text-muted">Reconciliation discrepancies could not be read consistently.</p>
+  {% elif ops.issues %}
+    <div class="table-responsive" tabindex="0" role="region" aria-label="Reconciliation discrepancies">
+      <table class="table table-hover">
+        <thead><tr><th scope="col">Last changed (NY)</th><th scope="col">Record</th><th scope="col">Issue</th></tr></thead>
+        <tbody>{% for item in ops.issues[:limit] %}
+          <tr><td class="mono">{{ item.at | ny }}</td><td>{{ item.kind }} · {{ item.reference }}</td>
+            <td class="operator-evidence">{{ item.issues | join(', ') }}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% if ops.issues | length > limit %}<p class="small text-muted">Showing the {{ limit }} most recently changed records.</p>{% endif %}
+  {% else %}
+    <p class="small text-muted">{{ 'No discrepancies recorded in this snapshot.' if ops.broker.current else 'No stored discrepancies shown; reconciliation is not current.' }}</p>
+  {% endif %}
+</details>
+
+<details class="operator-detail-group" id="ops-failures">
+  <summary id="ops-failures-summary">Recent execution failures {{ preview(ops.failures, limit) }}</summary>
+  <p class="small text-muted">Failures recorded in the execution journal. Uncertain replies and partial fills are not counted as rejections.</p>
+  {{ execution_table(ops.failures, 'The execution failure history could not be read.', 'No failures recorded in the execution journal.', limit) }}
+</details>

@@ -158,12 +158,18 @@ class _FakeJobs:
         self._running = False
 
 
+def _autostart_settings(tmp_path, monkeypatch):
+    # Enable this branch on the Settings passed to _FakeJobs tests only. The
+    # offline runner and tests that build the real app keep autostart disabled.
+    return replace(_settings_with_assets(tmp_path, monkeypatch), engine_autostart=True)
+
+
 def _lines(capsys) -> str:
     return capsys.readouterr().out
 
 
 def test_start_engine_starts_the_engine(tmp_path, monkeypatch, capsys):
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    settings = _autostart_settings(tmp_path, monkeypatch)
     jobs = _FakeJobs()
 
     result = run_mod.start_engine(jobs, settings)
@@ -176,7 +182,7 @@ def test_start_engine_starts_the_engine(tmp_path, monkeypatch, capsys):
 def test_start_engine_never_forces(tmp_path, monkeypatch, capsys):
     """Forcing past the lease guard is how two engines get to broadcast the same
     setup twice. Startup must always take the refusal."""
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    settings = _autostart_settings(tmp_path, monkeypatch)
     jobs = _FakeJobs()
 
     run_mod.start_engine(jobs, settings)
@@ -188,7 +194,7 @@ def test_start_engine_defers_to_an_engine_in_another_process(tmp_path,
                                                             monkeypatch, capsys):
     """A deployment that runs the scanner as its own task keeps exactly one
     engine; the web app stands down and the dashboard reads the lease."""
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    settings = _autostart_settings(tmp_path, monkeypatch)
     jobs = _FakeJobs({"ok": False, "reason": "engine_elsewhere",
                       "message": "Another process is already running the "
                                  "scanner (pid 4242)."})
@@ -207,7 +213,7 @@ def test_start_engine_defers_when_the_lease_process_is_still_alive(
     """The lease names a pid, the pid is there: the refusal stands, because a
     forced start would put two engines on the same registry and every setup on
     Telegram twice."""
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    settings = _autostart_settings(tmp_path, monkeypatch)
     jobs = _FakeJobs({"ok": False, "reason": "engine_elsewhere",
                       "message": "Another process is already running the "
                                  "scanner (pid 4242).",
@@ -228,7 +234,7 @@ def test_start_engine_takes_over_a_lease_whose_process_is_gone(tmp_path,
     leave the dashboard reporting an engine that is not there, and it would
     never try again. ``force=True`` is what the refusal message already tells
     the operator to do by hand."""
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    settings = _autostart_settings(tmp_path, monkeypatch)
     jobs = _FakeJobs(
         {"ok": False, "reason": "engine_elsewhere",
          "message": "Another process is already running the scanner (pid 4242).",
@@ -263,7 +269,7 @@ def test_pid_is_running_is_cautious_when_there_is_nothing_to_check():
 
 def test_start_engine_reports_a_failure_without_raising(tmp_path, monkeypatch,
                                                         capsys):
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    settings = _autostart_settings(tmp_path, monkeypatch)
     jobs = _FakeJobs({"ok": False, "reason": "backtest_running",
                       "message": "A backtest is running — wait for it to "
                                  "finish."})
@@ -284,9 +290,8 @@ def test_start_engine_is_off_when_the_setting_is_off(tmp_path, monkeypatch,
 
 
 def test_start_engine_explicit_flag_overrides_the_setting(tmp_path, monkeypatch):
-    """``--no-engine`` can only suppress a start, never cause one: a deployment
-    with ENGINE_AUTOSTART=false must not be startable by an argument."""
-    settings = _settings_with_assets(tmp_path, monkeypatch)
+    """An explicit autostart flag takes precedence over the setting."""
+    settings = _autostart_settings(tmp_path, monkeypatch)
     assert settings.engine_autostart is True
     jobs = _FakeJobs()
 

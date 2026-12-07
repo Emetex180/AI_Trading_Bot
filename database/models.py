@@ -6,8 +6,8 @@ Design notes
   Column helpers default to UTC.
 * ``JSON`` columns map to ``TEXT`` on SQLite and ``JSONB`` on PostgreSQL with
   the same code, so migrating only changes the connection URL.
-* Every id is a plain ``Integer`` PK; a unique ``fingerprint`` is the logical
-  key used to prevent duplicate signals/trades.
+* Signals use a unique ``fingerprint`` as their logical lookup key. Risk peaks
+  use the broker account identity as their scope.
 * Foreign keys are declared so later PostgreSQL DDL is clean.
 """
 from __future__ import annotations
@@ -216,6 +216,100 @@ class SystemEvent(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     event_time_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
                                                      default=_utcnow)
+
+
+class EmergencyStop(Base):
+    """Singleton persistent row for the global emergency stop.
+
+    There is exactly one row (id = 1). When ``active`` is true, every new order
+    is blocked regardless of AUTO_TRADING, any runtime override, or any
+    model-level enablement. The stop is persisted to SQLite so it survives
+    application restarts.
+
+    Reset requires an explicit call (``reset_emergency_stop``) and is audited
+    with a timestamp and reason.
+    """
+
+    __tablename__ = "emergency_stop"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    activation_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    activated_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reset_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reset_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+
+class RiskState(Base):
+    """Durable risk facts scoped to one broker login, server and currency.
+
+    No positions or P/L are inferred here. The claim holds capacity while a
+    submission is in flight or its disposition cannot be verified.
+    """
+
+    __tablename__ = "risk_state"
+
+    account_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    peak_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    capacity_claim: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    claim_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claim_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class ExecutionEvent(Base):
+    """One append-only fact in a live signal's execution trace."""
+
+    __tablename__ = "execution_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    attempt_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    signal_id: Mapped[int | None] = mapped_column(ForeignKey("signals.id"), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(16), nullable=False)
+    asset: Mapped[str] = mapped_column(String(64), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    occurred_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    evidence: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    broker_reference: Mapped[str | None] = mapped_column(String(31), index=True)
+    # Reconciliation dedupes each order/position fact independently; a single
+    # submission can link to more than one broker position identifier.
+    subject: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+
+
+class BrokerSubmission(Base):
+    """Account-scoped correlation anchor, committed before the broker call."""
+
+    __tablename__ = "broker_submissions"
+
+    reference: Mapped[str] = mapped_column(String(31), primary_key=True)
+    account_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    requested_volume: Mapped[float] = mapped_column(Float, nullable=False)
+    prepared_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    trade_id: Mapped[int | None] = mapped_column(ForeignKey("trades.id"), unique=True)
+    # Decimal strings keep native unsigned ticket IDs lossless in SQLite/JSON.
+    order_ticket: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    deal_ticket: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    retcode: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rejected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    voided: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class BrokerObservation(Base):
+    """Latest reconciliation evidence; changes are audited in SystemEvent."""
+
+    __tablename__ = "broker_observations"
+
+    account_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), primary_key=True)
+    record_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    checked_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    details: Mapped[dict] = mapped_column(JSON, nullable=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -437,9 +531,8 @@ class EngineState(Base):
     sleep for, and a reader treats the engine as alive while
     ``now - heartbeat_utc <= lease_seconds``.
 
-    Every other column mirrors a :class:`runner.LiveState` field, and is cleared
-    or marked stopped when the session ends, so a finished session can never
-    read as a live one.
+    The rest mirrors the live worker's state and operator evidence. The lease
+    and state must still be current before an observation can be shown as live.
     """
 
     __tablename__ = "engine_state"
@@ -465,6 +558,9 @@ class EngineState(Base):
     #: asset -> {"bid", "ask", "spread", "spread_points", "time_utc"}: the live
     #: quote read from the same terminal session the engine already holds.
     quotes: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Read-only operator evidence from the MT5 owner, not an execution gate.
+    operator_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict,
+                                                    server_default="{}")
     last_candle_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     next_open_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     signals_session: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

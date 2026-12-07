@@ -13,6 +13,7 @@ from trading.executor import (EXECUTION_FAILED, EXECUTION_SENT, EXECUTION_SKIPPE
                               Executor)
 from trading.risk_manager import RiskManager
 from trading.signal_engine import Signal
+from trading.symbol_spec import SymbolSpec
 
 
 def _signal(**kw) -> Signal:
@@ -59,10 +60,15 @@ def _settings(auto_trading: bool, auto_trading_override=None):
                            min_rr=1.5, risk_percent=1.0, order_deviation=20)
 
 
+def _broker_spec(symbol):
+    return SymbolSpec(symbol=symbol, volume_min=0.01, volume_step=0.01, volume_max=100.0)
+
+
 class _SendingExecutor(Executor):
     """Records the orders it would have placed, instead of placing them."""
 
     def __init__(self, *a, **kw):
+        kw.setdefault("spec", _broker_spec("TEST"))
         super().__init__(*a, **kw)
         self.calls = []
 
@@ -107,10 +113,10 @@ def test_no_symbol_and_off_still_disabled_first():
 # --------------------------------------------------------------------------- #
 # The master switch is an *override* over the .env baseline, not a second one.
 # --------------------------------------------------------------------------- #
-def test_an_override_arms_the_bot_where_env_says_off():
+def test_an_override_arms_the_bot_where_env_says_off(risk_store):
     ex = _SendingExecutor(settings=_settings(auto_trading=False,
                                              auto_trading_override=True),
-                          risk_manager=RiskManager(min_rr=1.5, risk_percent=1.0))
+                          spec=_broker_spec("USTEC"), repo=risk_store)
     res = ex.execute(_signal(), symbol="USTEC", equity=1000.0)
     assert res.status == EXECUTION_SENT
     assert len(ex.calls) == 1
@@ -127,11 +133,11 @@ def test_an_override_disarms_the_bot_where_env_says_on():
     assert ex.send_called is False
 
 
-def test_clearing_the_override_returns_the_env_baseline():
+def test_clearing_the_override_returns_the_env_baseline(risk_store):
     """What "Follow .env" does, without a restart."""
     settings = _settings(auto_trading=False, auto_trading_override=True)
     ex = _SendingExecutor(settings=settings,
-                          risk_manager=RiskManager(min_rr=1.5, risk_percent=1.0))
+                          spec=_broker_spec("USTEC"), repo=risk_store)
     assert ex.execute(_signal(), symbol="USTEC", equity=1000.0).status == EXECUTION_SENT
 
     settings.auto_trading_override = None
@@ -141,7 +147,7 @@ def test_clearing_the_override_returns_the_env_baseline():
     assert res.reason == "auto_trading_disabled"
 
 
-def test_the_switch_reads_a_settings_object_with_no_override_attribute():
+def test_the_switch_reads_a_settings_object_with_no_override_attribute(risk_store):
     """The gate is duck-typed so a partial settings stand-in still works.
 
     Guards the reason ``auto_trading_enabled`` uses ``getattr`` rather than
@@ -153,7 +159,7 @@ def test_the_switch_reads_a_settings_object_with_no_override_attribute():
     settings = SimpleNamespace(auto_trading=True, min_rr=1.5, risk_percent=1.0,
                                order_deviation=20)
     ex = _SendingExecutor(settings=settings,
-                          risk_manager=RiskManager(min_rr=1.5, risk_percent=1.0))
+                          spec=_broker_spec("USTEC"), repo=risk_store)
     assert ex.execute(_signal(), symbol="USTEC", equity=1000.0).status == EXECUTION_SENT
 
 
@@ -189,7 +195,7 @@ def test_risk_manager_recheck_blocks_when_geometry_tampered():
     assert ex.send_called is False
 
 
-def test_full_send_when_on_and_approved():
+def test_full_send_when_on_and_approved(risk_store):
     sent = []
 
     class SendingExecutor(Executor):
@@ -202,24 +208,26 @@ def test_full_send_when_on_and_approved():
             return type("R", (), {"retcode": 10009})()
 
     ex = SendingExecutor(settings=_settings(auto_trading=True),
-                         risk_manager=RiskManager(min_rr=1.5, risk_percent=1.0))
+                         spec=_broker_spec("USTEC"), repo=risk_store)
     res = ex.execute(_signal(), symbol="USTEC", equity=1000.0)
     assert res.status == EXECUTION_SENT
     assert len(ex.calls) == 1
     sym, entry, lots = ex.calls[0]
     assert sym == "USTEC"
     assert lots > 0
-    # 1000 equity * 1% = $10 at risk; risk per unit = 2.2 => 4.545 lots
-    assert abs(lots - 10.0 / 2.2) < 1e-9
+    # 1000 equity * 1% = $10 at risk over a 2.2 stop. Keep the greatest
+    # broker step at or below the original $10 / 2.2 lot budget.
+    assert lots == 4.54
+    assert lots <= 10.0 / 2.2 < lots + 0.01
 
 
-def test_broker_rejection_reported():
+def test_broker_rejection_reported(risk_store):
     class RejectingExecutor(Executor):
         def _order_send(self, symbol, signal, lots):
             return type("R", (), {"retcode": 10004})()  # requote
 
     ex = RejectingExecutor(settings=_settings(auto_trading=True),
-                           risk_manager=RiskManager(min_rr=1.5))
+                           spec=_broker_spec("USTEC"), repo=risk_store)
     res = ex.execute(_signal(), symbol="USTEC", equity=1000.0)
     assert res.status == EXECUTION_FAILED
     assert res.reason.startswith("broker_rejected:")
@@ -233,7 +241,7 @@ def test_executor_api_has_no_ai_override_parameter():
     assert not any(p.startswith("ai") for p in params)
 
 
-def test_executor_sizes_by_contract_spec_for_a_non_index_asset():
+def test_executor_sizes_by_contract_spec_for_a_non_index_asset(risk_store):
     """The same dollars buy a different number of lots in every asset class.
 
     A spec-less executor sizes FX as if 1 lot moved $1 per 1.0 of price, which
@@ -252,7 +260,7 @@ def test_executor_sizes_by_contract_spec_for_a_non_index_asset():
     forex = SymbolSpec(symbol="EURUSDm", contract_size=100000.0, digits=5,
                        volume_min=0.01, volume_step=0.01, volume_max=100.0,
                        tick_size=0.00001, tick_value=1.0)
-    ex = SendingExecutor(settings=_settings(auto_trading=True), spec=forex)
+    ex = SendingExecutor(settings=_settings(auto_trading=True), spec=forex, repo=risk_store)
 
     # 20-pip stop on EURUSD: $10 risk at $200 per lot => 0.05 lots.
     res = ex.execute(_signal(entry=1.0020, sl=1.0000, tp=1.0060),
@@ -262,8 +270,8 @@ def test_executor_sizes_by_contract_spec_for_a_non_index_asset():
     assert sent == [("EURUSDm", 0.05)]
 
 
-def test_executor_without_a_spec_keeps_legacy_index_sizing():
-    """No spec must never guess a contract size — it keeps the old behaviour."""
+def test_executor_without_a_spec_keeps_legacy_sizing_but_cannot_send(risk_store):
+    """The old index estimate is not evidence of an allowable broker volume."""
     sent = []
 
     class SendingExecutor(Executor):
@@ -271,6 +279,8 @@ def test_executor_without_a_spec_keeps_legacy_index_sizing():
             sent.append(lots)
             return type("R", (), {"retcode": 10009})()
 
-    ex = SendingExecutor(settings=_settings(auto_trading=True))
-    ex.execute(_signal(), symbol="USTEC", equity=1000.0)
-    assert sent == [pytest.approx(10.0 / 2.2)]
+    ex = SendingExecutor(settings=_settings(auto_trading=True), repo=risk_store)
+    result = ex.execute(_signal(), symbol="USTEC", equity=1000.0)
+    assert result.lots == pytest.approx(10.0 / 2.2)
+    assert (result.status, result.reason) == (EXECUTION_SKIPPED, "broker_volume_limits_unavailable")
+    assert sent == []

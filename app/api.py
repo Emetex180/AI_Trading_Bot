@@ -14,8 +14,8 @@ Two properties matter here:
   ``.env`` remains the baseline, and :func:`api_auto_trading` can set a
   session-only override on top of it — so the executor still records
   ``SKIPPED`` for every signal unless the switch is deliberately on, and a
-  restart always returns the bot to the ``.env`` value. No route here can reach
-  any other gate in :mod:`trading.executor`.
+  restart always returns the bot to the ``.env`` value. The separate emergency
+  stop is durable and takes precedence over this switch.
 """
 from __future__ import annotations
 
@@ -23,11 +23,14 @@ from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 from flask import abort, g, jsonify, request, url_for
+from sqlalchemy.exc import SQLAlchemyError
 
 from config import Settings
 from trading import time_utils as tu
+from trading.execution_monitoring import execution_monitoring_report
+from trading.risk_limits import RiskUnavailable, configured_limits, validate_limits
 
-from .auth import admin_required
+from .auth import admin_required, csrf_token, current_user, require_csrf
 from .display import ny_open_str
 
 # Bounds for the backtest form, so a typo cannot ask MT5 for 10 million bars.
@@ -68,6 +71,43 @@ def _payload() -> dict:
     if isinstance(body, dict):
         return body
     return request.form.to_dict()
+
+
+def _risk_json(cfg, repo) -> dict:
+    """Read operator risk status without asking MT5 from a request thread."""
+    try:
+        limits = configured_limits(cfg)
+        validate_limits(limits)
+    except RiskUnavailable:
+        limits = None
+    configured_stop = bool(getattr(cfg, "risk_emergency_stop", False))
+    data = {"limits": limits, "configuration_valid": limits is not None,
+            "configured_stop": configured_stop}
+
+    def stamp(when):
+        return when.isoformat() + "Z" if when is not None else None
+
+    try:
+        stop = repo.get_emergency_stop()
+        claims = repo.risk_claims()
+        events = repo.recent_events_by_source("risk", limit=20)
+    except SQLAlchemyError:
+        repo.session.rollback()
+        return dict(data, available=False, held=True, emergency_stop=None,
+                    capacity_claims=None, recent_events=None)
+    return dict(data, available=True,
+                held=bool(configured_stop or (stop and stop.active) or claims or limits is None),
+                emergency_stop={"active": bool(stop and stop.active),
+                    "activation_id": stop.activation_id if stop else None,
+                    "reason": stop.reason if stop else "",
+                    "activated_at_utc": stamp(stop.activated_at_utc) if stop else None,
+                    "reset_at_utc": stamp(stop.reset_at_utc) if stop else None,
+                    "reset_reason": stop.reset_reason if stop else ""},
+                capacity_claims=[{"id": row.capacity_claim,
+                    "signal_fingerprint": row.claim_fingerprint,
+                    "time_utc": stamp(row.claim_at_utc)} for row in claims],
+                recent_events=[{"message": event.message,
+                    "time_utc": stamp(event.event_time_utc)} for event in events])
 
 
 def _parse_int(raw, *, default, minimum: int, maximum: int) -> int | None:
@@ -629,6 +669,59 @@ def register_api(app) -> None:
             f"{result['auto_trading']}, baseline={result['baseline']})")
         return jsonify(result)
 
+    @app.get("/api/risk")
+    @admin_required
+    def api_risk():
+        data = _risk_json(cfg, g.repo)
+        return jsonify(risk=data, csrf_token=csrf_token()), (200 if data["available"] else 503), {
+            "Cache-Control": "no-store"}
+
+    @app.post("/api/risk")
+    @admin_required
+    def api_risk_control():
+        if not _origin_allowed():
+            abort(403)
+        if (denied := require_csrf()) is not None:
+            return denied
+        data = _payload()
+        reason, action = data.get("reason"), data.get("action")
+        repo = g.repo
+        try:
+            reason = repo.validate_risk_reason(reason)
+            actor = current_user().id
+            if action == "activate_stop":
+                repo.activate_emergency_stop(reason, actor_id=actor)
+            elif action in ("reset_stop", "acknowledge_submission"):
+                key = "activation_id" if action == "reset_stop" else "claim_id"
+                reviewed_id = data.get(key)
+                if not isinstance(reviewed_id, str) or len(reviewed_id) != 32:
+                    return jsonify(ok=False, reason=f"{key}_required"), 400
+                if action == "reset_stop":
+                    applied = repo.reset_emergency_stop(reason, actor_id=actor,
+                                                        activation_id=reviewed_id) is not None
+                else:
+                    applied = repo.acknowledge_risk_claim(reviewed_id, reason, actor_id=actor)
+                if not applied:
+                    return jsonify(ok=False, reason="risk_control_state_changed"), 409
+            else:
+                return jsonify(ok=False, reason="invalid_risk_control_action"), 400
+        except ValueError:
+            return jsonify(ok=False, reason="reason_required"), 400
+        except SQLAlchemyError:
+            return jsonify(ok=False, reason="risk_store_unavailable"), 503
+        return jsonify(ok=True, risk=_risk_json(cfg, repo))
+
+    @app.get("/api/execution-monitoring")
+    @admin_required
+    def api_execution_monitoring():
+        headers = {"Cache-Control": "no-store"}
+        try:
+            report = execution_monitoring_report(g.repo, tu.now_utc())
+        except SQLAlchemyError:
+            g.repo.session.rollback()
+            return jsonify(available=False, reason="execution_journal_unavailable"), 503, headers
+        return jsonify(available=True, **report), 200, headers
+
     @app.get("/api/status")
     @admin_required
     def api_status():
@@ -682,6 +775,7 @@ def register_api(app) -> None:
         payload["assets"] = asset_choices(cfg, g.repo)
         payload["backtest_defaults"] = {"bars": cfg.backtest_m1_bars}
         payload["ai"] = ai_status(cfg)
+        payload["risk"] = _risk_json(cfg, g.repo)
         return jsonify(payload)
 
 

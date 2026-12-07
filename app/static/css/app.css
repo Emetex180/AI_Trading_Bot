@@ -728,6 +728,33 @@ input[type="number"] {
   white-space: nowrap;
 }
 
+/* Operator console: use the same cards, tones and tables as the dashboard. */
+.meta-grid.operator-summary {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  margin-bottom: 1rem;
+}
+.operator-summary .pill,
+.operator-detail-group .pill { white-space: normal; vertical-align: middle; }
+.operator-detail { margin: .35rem 0 0; overflow-wrap: anywhere; }
+.operator-detail-group { border-top: 1px solid var(--c-line); }
+.operator-detail-group > summary {
+  cursor: pointer;
+  padding: .75rem 0;
+  font-weight: 600;
+}
+.operator-detail-group > summary:focus-visible {
+  outline: 2px solid var(--c-accent-soft);
+  outline-offset: 2px;
+}
+.operator-detail-group .table-responsive { overflow-x: auto; }
+.operator-evidence { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 575.98px) {
+  #ops-risk .table :is(th, td) {
+    padding: .5rem;
+    white-space: normal;
+  }
+}
+
 /* The live pill breathes while a session is actually running. */
 @keyframes pill-pulse {
   0%, 100% { opacity: 1; }

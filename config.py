@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,30 @@ def _env_int(key: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
+
+
+def _env_risk_limit(key: str, *, count: bool = False) -> float | int | None:
+    """Only an absent or blank value disables a limit; a typo must not."""
+    raw = _env_str(key)
+    if not raw:
+        return None
+    try:
+        value = int(raw) if count else float(raw)
+        if value > 0 and (count or isfinite(value)):
+            return value
+    except ValueError:
+        pass
+    unit = "a positive integer" if count else "a finite positive number"
+    raise ValueError(f"{key} must be blank or {unit}")
+
+
+def _env_emergency_stop() -> bool:
+    raw = _env_str("RISK_EMERGENCY_STOP").lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError("RISK_EMERGENCY_STOP must be a boolean")
 
 
 def _env_list(key: str, default: list[str]) -> list[str]:
@@ -424,6 +449,24 @@ class Settings:
     # Disabled by default; broker submission also requires AUTO_TRADING.
     model_3_enabled: bool = False
 
+    # --- Phase 1: portfolio limits (blank / None means unconfigured) -------
+    # NY day/week net realized trading losses in account currency.
+    risk_max_daily_loss: float | None = None
+    risk_max_weekly_loss: float | None = None
+    # Fall from the highest observed account equity, in account currency.
+    risk_max_drawdown: float | None = None
+    risk_max_open_positions: int | None = None
+    # Gross estimated loss to protective stops, in account currency (not lots).
+    risk_max_concurrent_exposure: float | None = None
+    # A separate NY-day submission budget for each model in this database.
+    risk_max_trades_per_model: int | None = None
+    # Independent configuration hold; cannot clear the persisted emergency stop.
+    risk_emergency_stop: bool = False
+    risk_telegram_alerts: bool = False
+
+    # Opt-in, read-only reconciliation in the existing live MT5 worker.
+    broker_reconciliation_enabled: bool = False
+
     @property
     def effective_auto_trading(self) -> bool:
         """The value every gate, log line and badge must read.
@@ -596,6 +639,16 @@ def _build_settings() -> Settings:
         support_email=_env_str_or("SUPPORT_EMAIL", "support@3rader.com"),
         avatar_max_bytes=_env_int("AVATAR_MAX_BYTES", 2 * 1024 * 1024),
         avatar_max_pixels=_env_int("AVATAR_MAX_PIXELS", 4096),
+        # --- Phase 1 global risk management (TASK 1) ----------------------- #
+        risk_max_daily_loss=_env_risk_limit("RISK_MAX_DAILY_LOSS"),
+        risk_max_weekly_loss=_env_risk_limit("RISK_MAX_WEEKLY_LOSS"),
+        risk_max_drawdown=_env_risk_limit("RISK_MAX_DRAWDOWN"),
+        risk_max_open_positions=_env_risk_limit("RISK_MAX_OPEN_POSITIONS", count=True),
+        risk_max_concurrent_exposure=_env_risk_limit("RISK_MAX_CONCURRENT_EXPOSURE"),
+        risk_max_trades_per_model=_env_risk_limit("RISK_MAX_TRADES_PER_MODEL", count=True),
+        risk_emergency_stop=_env_emergency_stop(),
+        risk_telegram_alerts=_env_bool("RISK_TELEGRAM_ALERTS"),
+        broker_reconciliation_enabled=_env_bool("BROKER_RECONCILIATION_ENABLED"),
     )
 
 

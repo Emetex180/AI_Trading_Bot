@@ -70,7 +70,8 @@ def prepare_asset(client, asset: Asset,
     if missing("volume_step"):
         spec = replace(spec, volume_min=fallback.volume_min,
                        volume_step=fallback.volume_step,
-                       volume_max=fallback.volume_max)
+                       volume_max=fallback.volume_max,
+                       volume_from_registry=True)
     if missing("digits"):
         spec = replace(spec, digits=fallback.digits)
 

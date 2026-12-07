@@ -125,6 +125,17 @@
   </div>
 </div>
 
+<section class="card mb-4" id="operations-card" aria-labelledby="operations-heading"
+         data-refresh-url="{{ url_for('operations_panel') }}">
+  <div class="card-header">
+    <h2 class="fs-6 m-0" id="operations-heading">Operations</h2>
+    <span class="small text-muted" id="operations-refresh-status" role="status"></span>
+  </div>
+  <div class="card-body" id="operations-data">
+    {% include '_operations.html' %}
+  </div>
+</section>
+
 <div class="card mb-4" id="live-card">
   <div class="card-header">
     <span>Live session</span>

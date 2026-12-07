@@ -49,6 +49,23 @@ def series(start_ny: datetime, rows: list[tuple], vol: int = 1) -> list[Candle]:
 
 
 @pytest.fixture
+def risk_store(tmp_path):
+    """A real risk store on temporary SQLite, never the app's configured file."""
+    from config import get_settings
+    from database.repository import Repository, ensure_schema, get_engine
+    from dataclasses import replace
+
+    settings = replace(get_settings(), db_url=f"sqlite:///{tmp_path / 'risk.db'}")
+    engine = get_engine(settings)
+    try:
+        ensure_schema(engine)
+        with Repository(settings=settings, engine=engine) as repo:
+            yield repo
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
 def make_candles():
     """Factory returning a callable that produces synthetic candles."""
     return c

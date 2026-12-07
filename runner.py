@@ -35,15 +35,19 @@ import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from math import isfinite
+from time import monotonic
 from typing import Any, Callable
 from uuid import uuid4
 
-from config import Settings, get_settings
+from config import Settings, get_settings, model_enabled
 from database.repository import Repository, init_db
 from trading import model2_sessions as m2_sessions
 from trading import sessions as sess
 from trading import time_utils as tu
 from trading.instrument import prepare_asset
+from trading.risk_limits import (RiskUnavailable, account_key, configured_limits,
+                                 observe_peak, validate_limits)
 
 # Live session states.
 LIVE_IDLE = "idle"
@@ -392,6 +396,7 @@ class JobManager:
         self._pending_backtest: dict[str, Any] | None = None
 
         self._live = LiveState()
+        self._operator_snapshot: dict = {}
         self._backtest = BacktestState()
         self._probe = ProbeState()
         self._broker = BrokerState()
@@ -485,6 +490,7 @@ class JobManager:
         try:
             with self._state_lock:
                 live = asdict(self._live)
+                operator = dict(self._operator_snapshot)
             repo.save_engine_state(
                 instance_id=self._instance_id,
                 pid=os.getpid(),
@@ -497,6 +503,7 @@ class JobManager:
                 price_times={k: _iso_or_none(v)
                              for k, v in live["price_times"].items()},
                 quotes={k: _jsonable_quote(v) for k, v in live["quotes"].items()},
+                operator_snapshot=operator,
                 last_candle_utc=live["last_candle_utc"],
                 next_open_utc=live["next_open_utc"],
                 signals_session=live["signals_session"],
@@ -607,6 +614,21 @@ class JobManager:
             self._account.last_error = ""
             self._account.fetched_at_utc = tu.now_utc()
 
+    def _remember_terminal_check(self, acc, trade_allowed: bool | None = None) -> None:
+        """Record the live worker's existing account read, not a fresh MT5 probe."""
+        with self._state_lock:
+            key = (self._operator_snapshot.get("terminal") or {}).get("account_key")
+            if acc is not None:
+                try:
+                    key = account_key(acc)
+                except RiskUnavailable:
+                    key = None
+            self._operator_snapshot["terminal"] = {
+                "available": acc is not None, "account_key": key,
+                "trade_allowed": trade_allowed,
+                "checked_at_utc": tu.now_utc().isoformat(),
+            }
+
     # ------------------------------------------------------------------ #
     # Live session
     # ------------------------------------------------------------------ #
@@ -656,6 +678,7 @@ class JobManager:
         with self._state_lock:
             self._stop_event = threading.Event()
             self._live = LiveState(state=LIVE_STARTING, started_at_utc=tu.now_utc())
+            self._operator_snapshot = {}
             thread = threading.Thread(target=self._live_worker, name="live-scanner",
                                       daemon=True)
             self._live_thread = thread
@@ -922,6 +945,27 @@ class JobManager:
                           f"starting; auto_trading="
                           f"{self.settings.effective_auto_trading}")
 
+                limits = configured_limits(self.settings)
+                try:
+                    validate_limits(limits)
+                except RiskUnavailable:
+                    limits = None
+                with self._state_lock:
+                    self._operator_snapshot.update(
+                        configured_stop=bool(getattr(self.settings, "risk_emergency_stop", False)),
+                        limits=limits,
+                        reconciliation_enabled=bool(getattr(self.settings, "broker_reconciliation_enabled", False)),
+                        expected={model: sorted(a.name for a in assets if model_enabled(self.settings, model, a))
+                                  for model in ("MODEL_1", "MODEL_2", "MODEL_3")},
+                    )
+                # A separate console must see the MT5 owner during warm-up,
+                # not only after the first completed pass.
+                self._publish_engine_state(repo, lease_seconds=SESSION_SLEEP_CAP_SECONDS)
+
+                pending_peaks = {}  # retain an observed high across a failed write
+                peak_error = ""
+                track_drawdown = getattr(self.settings, "risk_max_drawdown", None) is not None
+
                 def account_snapshot():
                     """Read the account, publishing it as the dashboard snapshot.
 
@@ -935,12 +979,36 @@ class JobManager:
                     ``None`` if the terminal will not answer — recorded as
                     unknown, never as a guess.
                     """
+                    nonlocal peak_error
                     try:
                         acc = client.account_info()
                         trade_allowed = client.terminal_trade_allowed()
                     except Exception:
+                        self._remember_terminal_check(None)
                         return None
+                    self._remember_terminal_check(acc, trade_allowed)
                     self._remember_account(acc, trade_allowed=trade_allowed)
+                    if acc is not None and track_drawdown:
+                        try:
+                            key = account_key(acc)
+                            if not isfinite(acc.equity):
+                                raise ValueError("invalid account equity")
+                            pending = pending_peaks.get(key)
+                            if pending is None or acc.equity > pending.equity:
+                                pending_peaks[key] = acc
+                            with repo.risk_transaction():
+                                observe_peak(repo, pending_peaks[key])
+                            pending_peaks.pop(key)
+                            peak_error = ""
+                        except Exception as exc:
+                            message = f"drawdown high-water mark unavailable ({type(exc).__name__})"
+                            if peak_error != message:
+                                self._emit(f"[risk] {message}")
+                                self._log(repo, "ERROR", "risk", message)
+                                peak_error = message
+                            # Do not size an order against an account for which
+                            # we could not persist the observed high-water mark.
+                            return None
                     return acc
 
                 def equity():
@@ -981,7 +1049,7 @@ class JobManager:
                     warm = market.fetch_m1_closed(resolved.broker_symbol, warm_count,
                                                   drop_forming=True)
                     sc = self._scanner_factory(resolved, self.settings, repo, equity)
-                    self._attach_console(sc)
+                    self._attach_console(sc, client)
                     sc.warm(warm)
                     scanners[resolved.name] = sc
                     self._log(repo, "INFO", "scanner",
@@ -996,7 +1064,7 @@ class JobManager:
                         try:
                             m2 = self._model2_scanner_factory(resolved, self.settings,
                                                               repo, equity)
-                            self._attach_console(m2)
+                            self._attach_console(m2, client)
                             m2.warm(warm)
                         except Exception as exc:
                             # A Model 2 failure must never take another model down.
@@ -1021,7 +1089,7 @@ class JobManager:
                         try:
                             m3 = self._model3_scanner_factory(resolved, self.settings,
                                                               repo, equity)
-                            self._attach_console(m3)
+                            self._attach_console(m3, client)
                             m3.warm(warm)
                         except Exception as exc:
                             self._log(repo, "ERROR", "scanner",
@@ -1036,14 +1104,19 @@ class JobManager:
                             self._emit(f"[scan] {resolved.name} Model 3 warmed with "
                                        f"{len(warm)} M1 candles.")
 
+                scanner_sets = {"MODEL_1": scanners, "MODEL_2": model2_scanners, "MODEL_3": model3_scanners}
+                poll = self.settings.scanner_poll_interval_ms / 1000.0
                 with self._state_lock:
                     self._live.assets = list(scanners)
                     self._live.state = LIVE_RUNNING
+                    self._operator_snapshot.update(
+                        loaded={model: sorted(group) for model, group in scanner_sets.items()},
+                        poll_seconds=poll,
+                    )
 
                 self._emit(f"[scan] LIVE — AUTO_TRADING="
                            f"{self.settings.effective_auto_trading}.")
 
-                poll = self.settings.scanner_poll_interval_ms / 1000.0
                 # ``None`` until the first evaluation, so the very first poll
                 # always logs its state rather than being suppressed as "no
                 # change" against a default.
@@ -1058,7 +1131,24 @@ class JobManager:
                 #: The unverified-broker-clock hold is announced once, not on
                 #: every poll — same reasoning as ``prev_line`` above.
                 clock_warned = False
+                reconciler = None
+                if getattr(self.settings, "broker_reconciliation_enabled", False):
+                    from trading.reconciliation import BrokerReconciler, POLL_SECONDS
+
+                    reconciler = BrokerReconciler(client, repo)
+                reconciliation_due, reconciliation_error = 0.0, ""
                 while not self._stop_event.is_set():
+                    if reconciler is not None and monotonic() >= reconciliation_due:
+                        # Same MT5 owner, including outside strategy windows.
+                        # A reporting failure must not take down the scanner.
+                        try:
+                            issue = reconciler.run()
+                        except Exception as exc:
+                            issue = f"could not persist reconciliation ({type(exc).__name__})"
+                        if issue and issue != reconciliation_error:
+                            self._emit(f"[reconciliation] {issue}")
+                        reconciliation_error = issue
+                        reconciliation_due = monotonic() + POLL_SECONDS
                     # ---- session-hours gate -------------------------------- #
                     now_ny = tu.now_ny()
                     for model2_scanner in model2_scanners.values():
@@ -1112,8 +1202,10 @@ class JobManager:
                         prev_line = line
 
                     if not active:
-                        # Nothing to poll for. Wait on the event so Stop is still
-                        # immediate.
+                        # Drawdown watches account equity even when strategies sleep.
+                        if track_drawdown:
+                            account_snapshot()
+                        # Nothing else to poll for. Stop still wakes this wait.
                         self._stop_event.wait(wait)
                         continue
 
@@ -1240,6 +1332,10 @@ class JobManager:
                         # cell are different facts, and the row carries the
                         # timestamp that tells them apart.
                         self._live.quotes.update(quotes)
+                        self._operator_snapshot.update(
+                            loaded={model: sorted(group) for model, group in scanner_sets.items()},
+                            scan_completed_at_utc=tu.now_utc().isoformat(),
+                        )
                     # Republished after the scan so the row carries this poll's
                     # data, not the previous one's. The pass already beat at the
                     # top of the loop; this second write is the fresh payload.
@@ -1568,6 +1664,16 @@ class JobManager:
         failure. The live worker publishes its own snapshot every poll, so the
         dashboard already holds a fresher figure than this route could fetch.
         """
+        if not self.is_live_running():
+            lease = self.engine_lease()
+            if lease.get("readable") is False:
+                return {"ok": False, "reason": "engine_state_unavailable",
+                        "message": "Cannot verify terminal ownership — account refresh not started.",
+                        "account": self.account_state()}
+            if lease.get("alive") and not lease.get("mine"):
+                return {"ok": False, "reason": "engine_elsewhere",
+                        "message": "The separate scanner owns MT5 — account refresh not started.",
+                        "account": self.account_state()}
         with self._state_lock:
             if self.is_live_running():
                 return {"ok": False, "reason": "live_running",
@@ -1731,14 +1837,13 @@ class JobManager:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
-    def _attach_console(self, sc) -> None:
-        """Give a scanner the live session's console sink.
+    def _attach_console(self, sc, client) -> None:
+        """Attach the worker's console sink and existing broker to the scanner."""
+        from trading.executor import Executor
 
-        Assigned here rather than passed into ``_default_scanner_factory``
-        because that factory's call signature is relied on by callers and tests.
-        A scanner that will not take the attribute is left alone — the session
-        still runs, it just has no console stream.
-        """
+        executor = getattr(sc, "executor", None)
+        if isinstance(executor, Executor) and executor.risk_client is None:
+            executor.risk_client = client
         try:
             sc.on_event = self._emit
         except Exception:

@@ -532,7 +532,7 @@
       : "No account read yet — press Refresh to read it from the terminal.";
   }
 
-  function renderAccount(account) {
+  function renderAccount(account, localTerminal) {
     if (!account) return;
     var card = byId("account-card");
     if (!card) return;                       /* not the dashboard */
@@ -547,7 +547,7 @@
      * and `fetched_at_utc` (set once a read has ever succeeded). A refusal is
      * harmless -- the route returns "live_running" and the live worker publishes
      * a fresher snapshot anyway. */
-    if (!accountAutoRequested && account.state === "idle"
+    if (localTerminal && !accountAutoRequested && account.state === "idle"
         && !account.fetched_at_utc) {
       accountAutoRequested = true;
       requestAccountRefresh();
@@ -689,13 +689,64 @@
   /* ---------------------------------------------------------------- */
   /* Loop                                                             */
   /* ---------------------------------------------------------------- */
+  var operationsBusy = false;
+  var lastOperationsHtml = null;
+
+  function refreshOperations() {
+    var card = byId("operations-card");
+    var target = byId("operations-data");
+    if (!card || !target || operationsBusy) return;
+    operationsBusy = true;
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { controller.abort(); }, 8000);
+    fetch(card.dataset.refreshUrl, { cache: "no-store", redirect: "error", signal: controller.signal })
+      .then(function (response) {
+        // Only mount the admin-only, autoescaped Jinja fragment, not a login
+        // page or an error document from an expired session.
+        if (!response.ok || response.headers.get("X-Console-Fragment") !== "operations") {
+          throw new Error("Operator snapshot unavailable");
+        }
+        return response.text();
+      })
+      .then(function (html) {
+        if (html !== lastOperationsHtml) {
+          var open = {};
+          target.querySelectorAll("details").forEach(function (group) {
+            open[group.id] = group.open;
+          });
+          var focus = document.activeElement;
+          var group = focus && target.contains(focus) && focus.closest("details");
+          target.innerHTML = html;
+          target.querySelectorAll("details").forEach(function (item) {
+            item.open = !!open[item.id];
+          });
+          if (group) {
+            var summary = byId(group.id + "-summary");
+            if (summary) summary.focus({ preventScroll: true });
+          }
+          lastOperationsHtml = html;
+        }
+        target.hidden = false;
+        text("operations-refresh-status", "");
+      })
+      .catch(function () {
+        target.hidden = true;
+        text("operations-refresh-status", "Operations data unavailable. Previously shown values are not current.");
+      })
+      .finally(function () {
+        clearTimeout(timeout);
+        operationsBusy = false;
+      });
+  }
+
   function tick() {
+    refreshOperations();
     getStatus(lastSignalId)
       .then(function (data) {
         renderAssets(data.assets);
         renderPill(data.live);
         renderLive(data.live);
-        renderAccount(data.account);
+        renderAccount(data.account, data.auto_trading_controllable !== false);
         renderAutoTrading(data);
         renderTerminalGate(data.account);
         renderBacktest(data.backtest);

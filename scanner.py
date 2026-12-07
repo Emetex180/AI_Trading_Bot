@@ -73,6 +73,12 @@ class AssetScanner:
         self.notifier = notifier or TelegramNotifier(settings=cfg)
         self.executor = executor or Executor(settings=cfg, spec=getattr(asset, "spec", None),
                                              asset=asset)
+        if isinstance(self.executor, Executor) and self.executor.repo is None:
+            # Models 2/3 inject the same Executor with their own strategy wiring.
+            self.executor.repo = self.repo
+        # Only the production shared Executor makes live broker statements.
+        # Keep the injected, observation-only and paper executors' interfaces.
+        self._trace_execution = type(self.executor) is Executor
         self.dedupe = dedupe or RecentSignals()
         self.processed = 0
 
@@ -116,27 +122,51 @@ class AssetScanner:
     def _on_signal(self, signal: Signal) -> bool:
         """Route one *approved* signal through the pipeline. Returns True if new."""
         if signal.status != "APPROVED":
+            if self._trace_execution:
+                self.repo.start_execution_trace(signal, block_reason="signal_not_approved")
             return False
         if not model_enabled(self.settings, getattr(signal, "model", "MODEL_1"), self.asset):
+            if self._trace_execution:
+                self.repo.start_execution_trace(signal, block_reason="model_disabled")
             return False
         if self.dedupe.is_duplicate(signal):
             return False
 
-        row = self.repo.save_signal(signal)          # idempotent on fingerprint
+        trace = None
+        if self._trace_execution:
+            admission = self.repo.start_execution_trace(signal, reject_duplicate=True)
+            if admission is None:
+                return False
+            row, trace = admission
+        else:
+            row = self.repo.save_signal(signal)      # idempotent on fingerprint
 
-        # AI advisory overlay: read-only, never touches risk geometry.
-        analysis = self.analyzer.analyze(signal)
-        apply_ai(signal, analysis)
-        if row is not None:
-            self.repo.update_signal_ai(row.id, signal)
+        phase = "before_execution"
+        trace_args = {"trace": trace} if trace is not None else {}
+        try:
+            # AI advisory overlay: read-only, never touches risk geometry.
+            analysis = self.analyzer.analyze(signal)
+            apply_ai(signal, analysis)
+            if row is not None:
+                self.repo.update_signal_ai(row.id, signal)
 
-        # ALERT ONLY broadcast.
-        self.notifier.send_signal(signal)
+            # ALERT ONLY broadcast.
+            self.notifier.send_signal(signal)
+            equity = self.equity_provider() if self.equity_provider is not None else None
+            phase = "executor"
+            result = self.executor.execute(signal, symbol=self.symbol, equity=equity, **trace_args)
+        except Exception as exc:
+            if trace is not None:
+                try:
+                    with self.repo.risk_transaction():
+                        self.repo.append_execution_event(trace,
+                            "EXECUTION_FAILED" if phase == "before_execution" else "EXECUTOR_ERROR",
+                            reason=f"{phase}:{type(exc).__name__}")
+                except Exception:
+                    self._emit("[scan] Could not persist the execution pipeline error")
+            raise
 
-        # Safe execution attempt (SKIPPED whenever auto-trading is disabled).
-        equity = self.equity_provider() if self.equity_provider is not None else None
-        result = self.executor.execute(signal, symbol=self.symbol, equity=equity)
-        self.repo.save_trade(result, signal_id=row.id if row is not None else None)
+        self.repo.save_trade(result, signal_id=row.id if row is not None else None, **trace_args)
 
         self.dedupe.mark(signal)
         self.processed += 1

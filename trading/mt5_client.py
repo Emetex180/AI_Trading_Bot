@@ -11,7 +11,7 @@ used as-is — nothing about the package is patched or replaced.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from config import Settings
@@ -27,6 +27,14 @@ except Exception:  # pragma: no cover - defensive
 
 class MT5Error(RuntimeError):
     """Raised when an MT5 operation cannot be performed."""
+
+
+BOT_ORDER_MAGIC = 202601
+
+
+def broker_ticket(value) -> str | None:
+    """Lossless key for a native unsigned MT5 identifier; zero means absent."""
+    return str(value) if type(value) is int and 0 < value < 2**64 else None
 
 
 #: Brokers put their server clock on quarter-hour boundaries, so a discovered
@@ -149,6 +157,76 @@ class MT5Client:
             leverage=acc.leverage,
             margin_free=acc.margin_free,
         )
+
+    def _account_rows(self, method: str, *args, **kwargs) -> tuple:
+        """Read in the worker's existing terminal session. None is not empty."""
+        if not self.is_connected():
+            raise MT5Error("MT5 account is disconnected")
+        rows = getattr(_mt5, method)(*args, **kwargs)
+        if rows is None:
+            raise MT5Error(f"{method} unavailable")
+        return tuple(rows)
+
+    def open_positions(self) -> tuple:
+        return self._account_rows("positions_get")
+
+    def working_orders(self) -> tuple:
+        return self._account_rows("orders_get")
+
+    def trade_deals(self, start_utc: datetime, end_utc: datetime) -> tuple:
+        """Account history for naive-UTC instants, as used by the repository."""
+        return self._account_rows("history_deals_get", start_utc.replace(tzinfo=timezone.utc),
+                                  end_utc.replace(tzinfo=timezone.utc))
+
+    def order_history(self, start_utc: datetime, end_utc: datetime) -> tuple:
+        return self._account_rows("history_orders_get", start_utc.replace(tzinfo=timezone.utc),
+                                  end_utc.replace(tzinfo=timezone.utc))
+
+    def order_by_ticket(self, order: str) -> tuple:
+        return self._account_rows("history_orders_get", ticket=int(order))
+
+    def deals_for_order(self, order: str) -> tuple:
+        # MT5's history_deals_get(ticket=...) expects an order ticket.
+        return self._account_rows("history_deals_get", ticket=int(order))
+
+    def deals_for_position(self, identifier: str) -> tuple:
+        return self._account_rows("history_deals_get", position=int(identifier))
+
+    def submission_in_capacity_view(self, order: int, deal: int) -> bool:
+        """A completed fill has reached the terminal's open-position view.
+
+        MT5 filters history by *order* ticket. Positions join to the deal by
+        stable position identifier, not by order/deal/position ticket. A
+        netting increase can match an older position, so require its update
+        to be at least as recent as the deal. An observed exit can remove it.
+        None of these checks change a trade's status or manufacture a position.
+        """
+        fills = self._account_rows("history_deals_get", ticket=order)
+        if not any(d.ticket == deal and d.order == order for d in fills):
+            return False
+        positions = {p.identifier: p for p in self.open_positions()}
+        for fill in fills:
+            if (fill.order != order or fill.type not in (0, 1) or fill.entry not in (0, 1, 2, 3)
+                    or not fill.position_id or not fill.time_msc):
+                return False
+            position = positions.get(fill.position_id)
+            if position is None:
+                if fill.entry not in (1, 3):  # OUT / OUT_BY can fully close a position.
+                    return False
+            elif position.time_update_msc < fill.time_msc:
+                return False
+        return True
+
+    def profit_at_price(self, direction: str, symbol: str, volume: float,
+                        price: float, exit_price: float) -> float:
+        """Use MT5's contract and currency conversion, without sending an order."""
+        if not self.is_connected():
+            raise MT5Error("MT5 account is disconnected")
+        order_type = _mt5.ORDER_TYPE_BUY if direction == "buy" else _mt5.ORDER_TYPE_SELL
+        profit = _mt5.order_calc_profit(order_type, symbol, volume, price, exit_price)
+        if profit is None:
+            raise MT5Error("order_calc_profit unavailable")
+        return profit
 
     @staticmethod
     def _info_dict(info: Any) -> dict[str, Any]:

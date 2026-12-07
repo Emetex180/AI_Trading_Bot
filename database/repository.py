@@ -10,15 +10,20 @@ default; setting ``DATABASE_URL`` migrates to PostgreSQL with no code change).
 """
 from __future__ import annotations
 
+import json
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from time import monotonic_ns
 from typing import Iterator
+from uuid import uuid4
 
-from sqlalchemy import (create_engine, delete, event, func, inspect, or_,
+from sqlalchemy import (and_, create_engine, delete, event, func, inspect, or_,
                         select, text, true, update)
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from config import Settings, get_settings
 from trading import time_utils as tu
+from trading.execution_trace import ExecutionTrace, order_facts, position_fact
 
 from . import models as m
 from .models import Base
@@ -112,6 +117,7 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("users", "updated_at", "DATETIME"),
     ("users", "deleted_at", "DATETIME"),
     ("users", "password_changed_at", "DATETIME"),
+    ("engine_state", "operator_snapshot", "JSON NOT NULL DEFAULT '{}'"),
 )
 
 # Indexes to (re)assert on every startup. Safe because ``IF NOT EXISTS`` is
@@ -122,6 +128,7 @@ _ENSURED_INDEXES: tuple[tuple[str, str, str], ...] = (
     # the column by ALTER, and this gives it the same index a fresh
     # ``create_all`` would have built, so filtering by model is fast either way.
     ("ix_signals_model", "signals", "model"),
+    ("ix_execution_events_stage", "execution_events", "stage"),
 )
 
 
@@ -278,17 +285,104 @@ class Repository:
         ).first()
         return row is not None
 
+    def _signal_row(self, sig) -> m.Signal:
+        row = self.session.scalar(select(m.Signal).where(m.Signal.fingerprint == sig.fingerprint()))
+        if row is None:
+            row = m.Signal(**_signal_values(sig))
+            self.session.add(row)
+        return row
+
     def save_signal(self, sig) -> m.Signal:
         """Insert a domain Signal as a row; dedupe on fingerprint (idempotent)."""
-        existing = self.session.execute(
-            select(m.Signal).where(m.Signal.fingerprint == sig.fingerprint())
-        ).scalar_one_or_none()
-        if existing is not None:
-            return existing
-        row = m.Signal(**_signal_values(sig))
-        self.session.add(row)
-        self.session.commit()
+        row = self._signal_row(sig)
+        if row.id is None:
+            self.session.commit()
         return row
+
+    def start_execution_trace(
+        self, sig, *, block_reason: str = "", reject_duplicate: bool = False,
+    ) -> tuple[m.Signal | None, ExecutionTrace] | None:
+        """Record a live signal; optionally admit an exact fingerprint only once."""
+        started_ns, generated_at = monotonic_ns(), _utcnow()
+        with self.risk_transaction():
+            row = None if block_reason else self._signal_row(sig)
+            # The indexed lookup and new signal commit share the same SQLite
+            # writer reservation. A crash before the outcome is known must
+            # not allow a second live send of this exact setup.
+            if reject_duplicate and row is not None and row.id is not None:
+                return None
+            self.session.flush()
+            trace = ExecutionTrace(uuid4().hex, row.id if row is not None else None,
+                                   sig.fingerprint(), sig.model, sig.asset, sig.direction, started_ns)
+            self.append_execution_event(trace, "SIGNAL_GENERATED", occurred_at_utc=generated_at,
+                                        evidence={"signal_time_utc": sig.entry_time_utc.isoformat()})
+            stage = {"APPROVED": "SIGNAL_APPROVED", "REJECTED": "SIGNAL_REJECTED"}.get(
+                sig.status, "SIGNAL_NOT_APPROVED")
+            self.append_execution_event(trace, stage, reason=sig.reason,
+                evidence={"signal_status": sig.status, "strategy_risk_approved": sig.risk_approved})
+            if block_reason:
+                self.append_execution_event(trace, "INELIGIBLE", reason=block_reason)
+        return row, trace
+
+    def append_execution_event(self, trace, stage: str, *, occurred_at_utc: datetime | None = None,
+                               reason: str = "", evidence: dict | None = None,
+                               broker_reference: str | None = None, subject: str = "") -> None:
+        """Stage a fact in the caller's transaction; do not commit inside the send gate."""
+        self.session.add(m.ExecutionEvent(attempt_id=trace.attempt_id, signal_id=trace.signal_id,
+            fingerprint=trace.fingerprint, model=trace.model, asset=trace.asset, direction=trace.direction,
+            stage=stage, occurred_at_utc=occurred_at_utc or _utcnow(), reason=reason,
+            evidence=evidence or {}, broker_reference=broker_reference, subject=subject))
+
+    def execution_events(self, *, signal_id: int | None = None, attempt_id: str | None = None,
+                         fingerprint: str | None = None) -> list[m.ExecutionEvent]:
+        """Journal in insertion order; native broker times are in each event's evidence."""
+        filters = {"signal_id": signal_id, "attempt_id": attempt_id, "fingerprint": fingerprint}
+        stmt = select(m.ExecutionEvent).filter_by(**{k: v for k, v in filters.items() if v is not None})
+        return list(self.session.scalars(stmt.order_by(m.ExecutionEvent.id)))
+
+    def execution_monitoring_events(self, start: datetime, through: datetime) -> Iterator[m.ExecutionEvent]:
+        """One statement for the day's signal cohort and its order evidence as of the read."""
+        row = m.ExecutionEvent
+        cohort = select(row.attempt_id).where(
+            row.stage == "SIGNAL_GENERATED", row.occurred_at_utc.between(start, through))
+        stmt = (select(row).where(row.attempt_id.in_(cohort), row.occurred_at_utc <= through,
+                    or_(row.subject == "order", row.stage.in_(("SIGNAL_GENERATED", "SUBMISSION_PREPARED",
+                        "ORDER_SUBMITTED", "BROKER_RESPONSE", "EXECUTION_FAILED", "INELIGIBLE"))))
+                .order_by(row.attempt_id, row.id).execution_options(yield_per=256))
+        yield from self.session.scalars(stmt)
+
+    def pending_execution_events(self, limit: int) -> list[m.ExecutionEvent]:
+        """Latest unresolved **order** state per attempt, not the latest journal row.
+
+        A local Trade save or an open position doesn't resolve an order's
+        pending remainder. Reconciliation can add ACCEPTED after learning a
+        terminal order state; that derived fact must not reopen the attempt.
+        """
+        pending = ("SUBMISSION_PREPARED", "ORDER_SUBMITTED", "EXECUTION_UNCERTAIN",
+                   "ORDER_STARTED", "ORDER_PLACED", "ORDER_PARTIAL", "ORDER_UNVERIFIED",
+                   "ORDER_REQUEST_ADD", "ORDER_REQUEST_MODIFY", "ORDER_REQUEST_CANCEL")
+        terminal = ("INELIGIBLE", "EXECUTION_FAILED", "ORDER_REJECTED", "ORDER_FILLED",
+                    "ORDER_CANCELLED", "ORDER_EXPIRED")
+        row, other = m.ExecutionEvent, aliased(m.ExecutionEvent)
+
+        def relevant(event, stages):
+            return and_(event.stage.in_((*stages, "ACCEPTED")),
+                        or_(event.stage != "ACCEPTED", event.evidence["source"].as_string() == "order_send"))
+
+        superseded = select(other.id).where(other.attempt_id == row.attempt_id,
+            other.id > row.id, relevant(other, (*pending, *terminal))).exists()
+        # A known request-build error is not in flight even if subsequent
+        # reconciliation observes no broker evidence for the prepared anchor.
+        never_sent = select(other.id).where(other.attempt_id == row.attempt_id,
+            other.stage == "EXECUTION_FAILED", other.subject == "").exists()
+        stmt = (select(row).where(relevant(row, pending), ~superseded, ~never_sent)
+                .order_by(row.id.desc()).limit(limit))
+        return list(self.session.scalars(stmt))
+
+    def recent_execution_failures(self, limit: int) -> list[m.ExecutionEvent]:
+        return list(self.session.scalars(select(m.ExecutionEvent)
+            .where(m.ExecutionEvent.stage.in_(("EXECUTION_FAILED", "EXECUTOR_ERROR")))
+            .order_by(m.ExecutionEvent.id.desc()).limit(limit)))
 
     def update_signal_ai(self, signal_id: int, sig) -> m.Signal | None:
         """Persist a signal's AI overlay after analysis (deduped save first)."""
@@ -411,7 +505,8 @@ class Repository:
     # ------------------------------------------------------------------ #
     # Trades (execution attempts)
     # ------------------------------------------------------------------ #
-    def save_trade(self, result, signal_id: int | None = None) -> m.Trade:
+    def save_trade(self, result, signal_id: int | None = None, *,
+                   trace: ExecutionTrace | None = None) -> m.Trade:
         row = m.Trade(
             signal_id=signal_id,
             fingerprint=result.signal_fingerprint,
@@ -431,9 +526,204 @@ class Repository:
             pnl_r=getattr(result, "pnl_r", 0.0),
             bars_held=getattr(result, "bars_held", 0),
         )
-        self.session.add(row)
-        self.session.commit()
+        reference = getattr(result, "broker_reference", None)
+        if not reference and trace is None:
+            self.session.add(row)
+            self.session.commit()
+            return row
+        # Save the local result and any correlation link together. Re-saving
+        # the same prepared broker request remains idempotent.
+        with self.risk_transaction():
+            submission = None
+            if reference:
+                submission = self.session.get(m.BrokerSubmission, reference, populate_existing=True)
+                if (submission is None or submission.voided
+                        or (submission.fingerprint, submission.symbol, submission.direction,
+                            submission.requested_volume) != (row.fingerprint, row.symbol,
+                                                             row.direction, row.lots)):
+                    raise ValueError("Trade does not match its broker submission anchor")
+                if submission.trade_id is not None:
+                    existing = self.session.get(m.Trade, submission.trade_id)
+                    if existing is None:
+                        raise ValueError("Broker submission references a missing trade")
+                    return existing
+            self.session.add(row)
+            self.session.flush()
+            if submission is not None:
+                submission.trade_id = row.id
+            if trace is not None:
+                if (trace.signal_id, trace.fingerprint, trace.asset, trace.direction) != (
+                        row.signal_id, row.fingerprint, row.asset, row.direction):
+                    raise ValueError("Trade does not match its execution trace")
+                if row.status == "SKIPPED" or row.reason == "no_broker_symbol":
+                    self.append_execution_event(trace, "INELIGIBLE", reason=row.reason)
+                if row.reason == "no_broker_symbol":
+                    self.append_execution_event(trace, "EXECUTION_FAILED", reason=row.reason)
+                self.append_execution_event(trace, "TRADE_RECORDED", reason=row.reason,
+                    broker_reference=reference, evidence={"trade_id": row.id, "local_status": row.status})
         return row
+
+    # ------------------------------------------------------------------ #
+    # Broker reconciliation. These facts never rewrite Trade or Signal.
+    # ------------------------------------------------------------------ #
+    def prepare_broker_submission(self, **fields) -> None:
+        self.session.add(m.BrokerSubmission(**fields))
+
+    def update_broker_submission(self, reference: str, **fields) -> None:
+        row = self.session.get(m.BrokerSubmission, reference, populate_existing=True)
+        if row is None:
+            raise ValueError("Missing broker submission anchor")
+        for name, value in fields.items():
+            setattr(row, name, value)
+
+    def broker_submissions(self, account: str) -> list[m.BrokerSubmission]:
+        return list(self.session.scalars(select(m.BrokerSubmission)
+            .where(m.BrokerSubmission.account_key == account, m.BrokerSubmission.voided.is_(False))
+            .order_by(m.BrokerSubmission.reference).execution_options(populate_existing=True)))
+
+    def broker_submission_trades(self, account: str) -> dict[int, m.Trade]:
+        rows = self.session.scalars(select(m.Trade).join(m.BrokerSubmission,
+            m.BrokerSubmission.trade_id == m.Trade.id).where(m.BrokerSubmission.account_key == account)
+            .execution_options(populate_existing=True))
+        return {row.id: row for row in rows}
+
+    def unlinked_broker_trades(self, since: datetime, until: datetime) -> list[m.Trade]:
+        """Legacy live attempts have no provable account or broker identity."""
+        linked = select(m.BrokerSubmission.reference).where(m.BrokerSubmission.trade_id == m.Trade.id)
+        return list(self.session.scalars(select(m.Trade).where(
+            m.Trade.outcome == "", m.Trade.requested_at_utc >= since,
+            m.Trade.requested_at_utc <= until, ~linked.exists(),
+            or_(m.Trade.status == "SENT", (m.Trade.status == "FAILED") & or_(
+                m.Trade.reason.startswith("broker_rejected:"),
+                m.Trade.reason.startswith("order_send_error:"))))))
+
+    def broker_observations(self, account: str) -> dict[tuple[str, str], dict]:
+        rows = self.session.scalars(select(m.BrokerObservation)
+            .where(m.BrokerObservation.account_key == account)
+            .execution_options(populate_existing=True))
+        return {(row.kind, row.record_key): row.details for row in rows}
+
+    def broker_dashboard_rows(self, account: str | None, limit: int) -> dict:
+        """Read bounded account evidence and its watermark, without polling MT5."""
+        table = m.BrokerObservation
+        poll_key = ("", "poll", "terminal")
+
+        def watermark():
+            poll = self.session.get(table, poll_key, populate_existing=True)
+            return (poll.checked_at_utc, poll.details) if poll is not None else (None, {})
+
+        checked_at, poll = watermark()
+        matched = bool(account and poll.get("account_key") == account)
+        positions = []
+        if matched and poll.get("state") == "OBSERVED":
+            positions = list(self.session.scalars(select(table).where(
+                table.account_key == account, table.kind == "position",
+                table.details["state"].as_string() == "OPEN")
+                .order_by(table.record_key).limit(limit).execution_options(populate_existing=True)))
+        scope = (table.account_key == "") & (table.kind == "legacy_trade")
+        if account:
+            scope = scope | (table.account_key == account)
+        issues = list(self.session.scalars(select(table).where(
+            scope, func.json_array_length(table.details["issues"]) > 0)
+            .order_by(table.checked_at_utc.desc(), table.kind, table.record_key)
+            .limit(limit).execution_options(populate_existing=True)))
+        # A reconciliation pass atomically advances its watermark. Never mix
+        # that new book with a previous pass's time or account identity.
+        if watermark() != (checked_at, poll):
+            return {"state": "CHANGED", "checked_at": None, "matched": False,
+                    "positions": [], "issues": []}
+        return {"state": poll.get("state"), "checked_at": checked_at, "matched": matched,
+                "positions": positions, "issues": issues}
+
+    def save_broker_observations(self, checked_at: datetime, *, account: str | None,
+                                 entries: dict, error: str = "") -> None:
+        """Publish one pass atomically. An outage or stale pass cannot erase facts."""
+        poll_key = ("", "poll", "terminal")
+        with self.risk_transaction():
+            poll = self.session.get(m.BrokerObservation, poll_key, populate_existing=True)
+            if poll is not None and poll.checked_at_utc >= checked_at:
+                return
+            updates = {} if error else dict(entries)
+            updates[poll_key] = {"state": "UNAVAILABLE" if error else "OBSERVED",
+                                 "account_key": account, "error": error}
+            changed_references = set()
+            for key, details in updates.items():
+                row = self.session.get(m.BrokerObservation, key, populate_existing=True)
+                if row is not None and row.details == details:
+                    if key == poll_key:
+                        row.checked_at_utc = checked_at
+                    continue
+                previous = row.details if row is not None else None
+                if row is None:
+                    row = m.BrokerObservation(account_key=key[0], kind=key[1], record_key=key[2])
+                    self.session.add(row)
+                row.details = details
+                row.checked_at_utc = checked_at
+                self.session.add(m.SystemEvent(level="WARN" if error or details.get("issues") else "INFO",
+                    source="reconciliation", event_time_utc=checked_at,
+                    message=json.dumps({"account_key": key[0] or None, "kind": key[1], "key": key[2],
+                                        "previous_state": previous.get("state") if previous else None,
+                                        "evidence": details}, sort_keys=True, allow_nan=False)))
+                if key[0] == account and key[1] == "submission":
+                    changed_references.add(key[2])
+                elif key[0] == account and key[1] == "position":
+                    changed_references.update(details.get("links", {}))
+            if changed_references:
+                self._trace_broker_observations(checked_at, account, updates, changed_references)
+
+    def _trace_broker_observations(self, checked_at, account, updates, references) -> None:
+        # Only new trace anchors, on the exact polled account. Never backfill
+        # an earlier Trade based on its fingerprint, symbol or volume.
+        prepared = self.session.scalars(select(m.ExecutionEvent)
+            .join(m.BrokerSubmission, m.BrokerSubmission.reference == m.ExecutionEvent.broker_reference)
+            .where(m.ExecutionEvent.stage == "SUBMISSION_PREPARED",
+                   m.ExecutionEvent.broker_reference.in_(references),
+                   m.BrokerSubmission.account_key == account, m.BrokerSubmission.voided.is_(False))
+            .order_by(m.ExecutionEvent.id)).all()
+        for trace in prepared:
+            reference = trace.broker_reference
+            submission = updates.get((account, "submission", reference))
+            if submission is None:
+                continue
+            symbol = trace.evidence["symbol"]
+            state, reason, deals = order_facts(submission, symbol, trace.direction)
+            evidence = {key: submission.get(key) for key in (
+                "order_ticket", "response_deal_ticket", "retcode", "broker_order", "deals", "issues")}
+            evidence.update(source="reconciliation", reported_state=submission["state"])
+            self._append_observed_stage(trace, f"ORDER_{state}", "order", checked_at, evidence, reason)
+            if state in {"PLACED", "PARTIAL", "FILLED"} or deals:
+                self._append_observed_stage(trace, "ACCEPTED", "acceptance", checked_at, evidence)
+            if state == "REJECTED":
+                self._append_observed_stage(trace, "EXECUTION_FAILED", "broker_rejection", checked_at,
+                                            evidence, "broker_order_rejected")
+
+            openings = {}
+            for deal in deals:
+                # OUT/OUT_BY can reduce another trade's exposure on netting
+                # accounts. They are executions, not newly opened positions.
+                if deal["entry"] in (0, 2) and deal["broker_time_msc"]:
+                    openings.setdefault(deal["position"], []).append(deal)
+            for ident, fills in openings.items():
+                position = updates.get((account, "position", ident))
+                if not position or reference not in position.get("links", {}):
+                    continue
+                fact = position_fact(position, fills, symbol, trace.direction)
+                if fact is None:
+                    continue
+                stage, broker, reason = fact
+                self._append_observed_stage(trace, stage, f"position:{ident}", checked_at,
+                    {"source": "reconciliation", "position_identifier": ident,
+                     "opening_deal_tickets": [fill["ticket"] for fill in fills], "broker": broker}, reason)
+
+    def _append_observed_stage(self, trace, stage, subject, checked_at, evidence, reason="") -> None:
+        previous = self.session.scalar(select(m.ExecutionEvent)
+            .where(m.ExecutionEvent.attempt_id == trace.attempt_id, m.ExecutionEvent.subject == subject)
+            .order_by(m.ExecutionEvent.id.desc()).limit(1))
+        if previous is not None and previous.stage == stage:
+            if subject != "order" or (previous.evidence == evidence and previous.reason == reason):
+                return
+        self.append_execution_event(trace, stage, subject=subject, reason=reason, evidence=evidence,
+                                    occurred_at_utc=checked_at, broker_reference=trace.broker_reference)
 
     def recent_trades(self, limit: int = 100) -> list[m.Trade]:
         rows = self.session.execute(
@@ -1005,7 +1295,7 @@ class Repository:
         against, and is why the dashboard distinguishes "no engine" from "an
         engine with nothing to report" instead of rendering both as one thing.
         """
-        return self.session.get(m.EngineState, 1)
+        return self.session.get(m.EngineState, 1, populate_existing=True)
 
     # ------------------------------------------------------------------ #
     # Plans
@@ -1502,6 +1792,138 @@ class Repository:
         stats["payments_total"] = int(self.session.execute(
             select(func.count()).select_from(m.Payment)).scalar_one())
         return stats
+
+    # ------------------------------------------------------------------ #
+    # Trading risk controls
+    # ------------------------------------------------------------------ #
+    @contextmanager
+    def risk_transaction(self):
+        """Serialize risk decisions, order dispatch and control changes in SQLite.
+
+        Acquire the writer reservation *before* reading the stop. Otherwise
+        a separate web process could commit a stop between the check and send.
+        Callers use a session with no uncommitted writes on entry.
+        """
+        try:
+            self.session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            yield
+            self.session.commit()
+        except BaseException:
+            self.session.rollback()
+            raise
+
+    def get_emergency_stop(self) -> m.EmergencyStop | None:
+        """Force a read rather than trusting a session's cached stop row."""
+        return self.session.get(m.EmergencyStop, 1, populate_existing=True)
+
+    @staticmethod
+    def validate_risk_reason(reason: str) -> str:
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+            raise ValueError("A reason of 1–500 characters is required.")
+        return reason.strip()
+
+    def activate_emergency_stop(self, reason: str, *, actor_id: int) -> m.EmergencyStop:
+        reason = self.validate_risk_reason(reason)
+        with self.risk_transaction():
+            now = _utcnow()
+            row = self.get_emergency_stop()
+            if row is None:
+                row = m.EmergencyStop(id=1)
+                self.session.add(row)
+            row.active = True
+            row.activation_id = uuid4().hex
+            row.reason = reason
+            row.activated_at_utc = now
+            row.reset_at_utc = None
+            row.reset_reason = ""
+            self.session.add(m.SystemEvent(level="WARN", source="emergency_stop",
+                message=f"Activated {row.activation_id} by admin #{actor_id}: {reason}",
+                event_time_utc=now))
+        return row
+
+    def reset_emergency_stop(self, reason: str, *, actor_id: int,
+                             activation_id: str) -> m.EmergencyStop | None:
+        """Reset only the activation the operator explicitly reviewed."""
+        reason = self.validate_risk_reason(reason)
+        with self.risk_transaction():
+            row = self.get_emergency_stop()
+            if row is None or not row.active or row.activation_id != activation_id:
+                return None
+            now = _utcnow()
+            row.active = False
+            row.reset_at_utc = now
+            row.reset_reason = reason
+            self.session.add(m.SystemEvent(level="WARN", source="emergency_stop",
+                message=f"Reset {activation_id} by admin #{actor_id}: {reason}",
+                event_time_utc=now))
+        return row
+
+    def get_risk_state(self, account_key: str, *, create: bool = False) -> m.RiskState | None:
+        row = self.session.get(m.RiskState, account_key, populate_existing=True)
+        if row is None and create:
+            row = m.RiskState(account_key=account_key)
+            self.session.add(row)
+        return row
+
+    def risk_claims(self) -> list[m.RiskState]:
+        return list(self.session.scalars(select(m.RiskState)
+            .where(m.RiskState.capacity_claim.is_not(None))
+            .execution_options(populate_existing=True)))
+
+    def acknowledge_risk_claim(self, claim: str, reason: str, *, actor_id: int) -> bool:
+        """Clear only a reviewed claim, while keeping the emergency stop active."""
+        reason = self.validate_risk_reason(reason)
+        with self.risk_transaction():
+            stop = self.get_emergency_stop()
+            if stop is None or not stop.active:
+                return False
+            row = self.session.scalars(select(m.RiskState)
+                .where(m.RiskState.capacity_claim == claim)
+                .execution_options(populate_existing=True)).one_or_none()
+            if row is None:
+                return False
+            self.session.add(m.SystemEvent(level="WARN", source="risk",
+                message=f"Submission {claim} ({row.claim_fingerprint}) reviewed "
+                        f"by admin #{actor_id}: {reason}"))
+            self.clear_risk_claim(row)
+        return True
+
+    @staticmethod
+    def clear_risk_claim(row: m.RiskState) -> None:
+        row.capacity_claim = None
+        row.claim_at_utc = None
+        row.claim_fingerprint = None
+
+    def model_submissions_since(self, model: str, start_utc: datetime) -> int:
+        """Count reserved sends plus pre-rollout live sends that have no journal."""
+        journal = select(m.SystemEvent.id).where(
+            m.SystemEvent.source == f"risk_submission:{model}",
+            m.SystemEvent.event_time_utc >= start_utc)
+        reserved = self.session.scalar(select(func.count()).select_from(journal.subquery()))
+        legacy = self.session.scalar(select(func.count()).select_from(m.Trade)
+            .join(m.Signal, m.Signal.id == m.Trade.signal_id)
+            .where(m.Signal.model == model, m.Trade.requested_at_utc >= start_utc,
+                   m.Trade.status == "SENT", m.Trade.outcome == "",
+                   ~journal.where(m.SystemEvent.message == m.Trade.fingerprint).exists()))
+        return int(reserved) + int(legacy)
+
+    def reserve_model_submission(self, model: str, fingerprint: str, when: datetime) -> None:
+        self.session.add(m.SystemEvent(level="INFO", source=f"risk_submission:{model}",
+                                       message=fingerprint, event_time_utc=when))
+
+    def record_risk_block(self, message: str, *, alert_key: str | None = None) -> bool:
+        """Persist every block; reserve at most one Telegram alert per key/hour."""
+        with self.risk_transaction():
+            self.session.add(m.SystemEvent(level="WARN", source="risk", message=message))
+            if not alert_key:
+                return False
+            recent = self.session.scalar(select(m.SystemEvent.id).where(
+                m.SystemEvent.source == "risk_alert", m.SystemEvent.message == alert_key,
+                m.SystemEvent.event_time_utc >= _utcnow() - timedelta(hours=1)).limit(1))
+            if recent is not None:
+                return False
+            self.session.add(m.SystemEvent(level="INFO", source="risk_alert", message=alert_key))
+            return True
 
 
 def iter_session(settings: Settings | None = None) -> Iterator[Session]:

@@ -15,7 +15,7 @@ from trading.model3_live import Model3LiveScanner
 from trading import time_utils as tu
 from test_model2 import ASSET, _repo, _settings
 from test_model2_lifecycle import quote, example_signal
-from test_executor import _signal, _SendingExecutor
+from test_executor import _broker_spec, _signal, _SendingExecutor
 from test_web import _sign_in
 
 
@@ -37,9 +37,10 @@ def test_dashboard_master_controls_existing_scanners_of_all_models(monkeypatch):
     monkeypatch.setattr(Executor, "_order_send", lambda self, symbol, signal, lots:
         calls.append((signal.model, lots)) or SimpleNamespace(retcode=10009))
     # Production factories, constructed BEFORE the dashboard override changes.
-    scanners = [_default_scanner_factory(ASSET, settings, repo, lambda: 1000),
-                _default_model2_scanner_factory(ASSET, settings, repo, lambda: 1000),
-                _default_model3_scanner_factory(ASSET, settings, repo, lambda: 1000)]
+    asset = replace(ASSET, spec=_broker_spec(ASSET.broker_symbol))
+    scanners = [_default_scanner_factory(asset, settings, repo, lambda: 1000),
+                _default_model2_scanner_factory(asset, settings, repo, lambda: 1000),
+                _default_model3_scanner_factory(asset, settings, repo, lambda: 1000)]
     assert all(sc.executor.settings is jobs.settings for sc in scanners)
     signals = [_signal(setup_id="model-1"),
                example_signal(),
@@ -95,9 +96,9 @@ def test_master_does_not_bypass_risk_checks(model):
 
 
 @pytest.mark.parametrize("model", ["MODEL_1", "MODEL_2", "MODEL_3"])
-def test_disarm_during_sizing_is_rechecked_before_send(model):
+def test_disarm_during_sizing_is_rechecked_before_send(model, risk_store):
     settings = _settings(auto_trading_override=True, model_3_enabled=True)
-    ex = _SendingExecutor(settings=settings)
+    ex = _SendingExecutor(settings=settings, repo=risk_store)
     def size(*args):
         settings.auto_trading_override = False
         return 1
@@ -106,9 +107,9 @@ def test_disarm_during_sizing_is_rechecked_before_send(model):
     assert result.reason == "auto_trading_disabled" and not ex.calls
 
 
-def test_future_models_share_master_and_fail_closed_until_enabled():
+def test_future_models_share_master_and_fail_closed_until_enabled(risk_store):
     settings = _settings(auto_trading_override=True)
-    ex = _SendingExecutor(settings=settings)
+    ex = _SendingExecutor(settings=settings, repo=risk_store)
     signal = _signal(model="MODEL_3")
     assert ex.execute(signal, symbol="TEST", equity=1000).reason == "model_disabled"
     settings.model_3_enabled = True

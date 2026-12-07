@@ -338,6 +338,12 @@ class TelegramNotifier:
             return SendResult(ok=False, error="telegram_disabled")
         return self._deliver(text + f"\n\n{ALERT_ONLY_TAG}")
 
+    def send_operator_alert(self, text: str) -> SendResult:
+        """Operational alerts go only to the configured chat, never the mirror."""
+        if not self.enabled or not self.settings.telegram_chat_id:
+            return SendResult(ok=False, error="telegram_disabled")
+        return self.transport(text + f"\n\n{ALERT_ONLY_TAG}")
+
     def _deliver(self, text: str) -> SendResult:
         """Post ``text`` to the primary chat, then mirror it to the channel.
 

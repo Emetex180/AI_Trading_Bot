@@ -54,6 +54,7 @@ from .api import asset_choices, register_api
 from .auth import (admin_required, bootstrap_admin, current_user,
                    register_auth)
 from .client import live_view, register_client
+from .operations import operator_snapshot
 from .plans import format_minor as _format_minor, price_of as _price_of, spec_rows
 from .public import home_context, register_public
 from .profile import register_profile
@@ -471,6 +472,7 @@ def create_app(settings: Settings | None = None,
             model3_stats=model3_stats,
             model3_enabled=bool(getattr(cfg, "model_3_enabled", False)),
             job_state=job_state,
+            operations=operator_snapshot(cfg, repo, jobs),
             recent_signals=repo.recent_signals(12),
             recent_events=repo.recent_events(8),
             # The whole registry, not just the enabled slice: the card marks each
@@ -480,7 +482,14 @@ def create_app(settings: Settings | None = None,
             assets=assets,
             telegram_ready=(cfg.telegram_enabled and cfg.telegram_bot_token
                             and cfg.telegram_chat_id),
-        )
+        ), 200, {"Cache-Control": "no-store"}
+
+    @app.get("/console/operations")
+    @_console_only
+    def operations_panel():
+        data = operator_snapshot(cfg, g.repo, jobs)
+        return render_template("_operations.html", operations=data), 200, {
+            "Cache-Control": "no-store", "X-Console-Fragment": "operations"}
 
     @app.get("/console/signals")
     @_console_only

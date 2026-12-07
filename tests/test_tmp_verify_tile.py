@@ -1,15 +1,10 @@
-"""Throwaway: render the console and print the account tile (deleted after use).
+"""Console account tile diagnostics.
 
-Two things changed underneath this diagnostic and are reflected here:
-
-* the dashboard moved to ``/console`` and is now admin-only, so it signs in
-  against a throwaway in-memory database — the real one is never written to;
-* the live MT5 read needs a terminal, so it skips rather than fails on a machine
-  that has none. It used to fail the whole suite on any server without MT5.
-
-The account values it prints still come from the real ``JobManager`` and the
-real terminal, which is the entire point of the diagnostic.
+The render test uses a throwaway in-memory database. The live account test
+requires explicit opt-in on an isolated demo terminal, never a terminal the
+scanner already owns. Test collection does not connect to MT5.
 """
+import os
 import re
 from dataclasses import replace
 
@@ -54,29 +49,17 @@ def test_print_dashboard_account_tile():
         print(f"  {label} = {m.group(1).strip()!r}" if m else f"  {label} NOT FOUND")
 
 
-def _mt5_terminal_here() -> bool:
-    """True when this machine has a reachable terminal to read an account from."""
-    try:
-        from trading.mt5_client import MT5Client
-    except Exception:                   # pragma: no cover - import-time only
-        return False
-    client = MT5Client(get_settings())
-    try:
-        return bool(client.connect())
-    except Exception:
-        return False
-
-
-@pytest.mark.skipif(not _mt5_terminal_here(),
-                    reason="no MetaTrader 5 terminal on this machine")
+@pytest.mark.skipif(os.environ.get("RUN_LIVE_MT5_DIAGNOSTIC") != "1",
+                    reason="manual MT5 account diagnostic requires isolated demo opt-in")
 def test_live_mt5_account_read():
     """Prove the server-side path returns the real MT5 account."""
     from runner import JobManager
 
     jm = JobManager()
-    jm.request_account_refresh()
-    state = jm.wait_for_account(timeout=30)
-    jm.shutdown()
-    print(f"  account state = {state}")
-    assert state["state"] == "done", state
-    assert state["balance"] is not None
+    try:
+        jm.request_account_refresh()
+        state = jm.wait_for_account(timeout=30)
+        assert state["state"] == "done"
+        assert state["balance"] is not None
+    finally:
+        jm.shutdown()

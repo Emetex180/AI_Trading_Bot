@@ -22,7 +22,8 @@ def main():
         os.environ.update(
             AUTO_TRADING="false", MODEL_1_ENABLED="true", MODEL_2_ENABLED="false",
             AI_ENABLED="false", TELEGRAM_ENABLED="false", EMAIL_ENABLED="false",
-            ENGINE_AUTOSTART="false", DATABASE_URL=f"sqlite:///{Path(folder) / 'tests.db'}",
+            ENGINE_AUTOSTART="false", RUN_LIVE_MT5_DIAGNOSTIC="0",
+            DATABASE_URL=f"sqlite:///{Path(folder) / 'tests.db'}",
             PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         )
         sys.dont_write_bytecode = True
