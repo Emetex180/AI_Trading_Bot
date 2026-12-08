@@ -66,6 +66,11 @@ class AccountSummary:
     equity: float
     leverage: int | None
     margin_free: float
+    #: Broker-reported account trade mode (MT5 ACCOUNT_TRADE_MODE_* raw int:
+    #: 0 demo, 1 contest, 2 real), or None when the terminal object did not
+    #: report one. Captured verbatim for Phase 2 evidence; nothing in the
+    #: client interprets it, and absence is never filled with a guess.
+    trade_mode: int | None = None
 
     def as_dict(self) -> dict:
         return self.__dict__.copy()
@@ -158,6 +163,7 @@ class MT5Client:
             equity=acc.equity,
             leverage=acc.leverage,
             margin_free=acc.margin_free,
+            trade_mode=getattr(acc, "trade_mode", None),
         )
 
     def _account_rows(self, method: str, *args, **kwargs) -> tuple:

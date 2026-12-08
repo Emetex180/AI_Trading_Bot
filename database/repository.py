@@ -603,6 +603,21 @@ class Repository:
             .execution_options(populate_existing=True))
         return {(row.kind, row.record_key): row.details for row in rows}
 
+    def all_broker_observations(self, kind: str | None = None) -> list[m.BrokerObservation]:
+        """Every broker observation row (optionally one kind), deterministic order.
+
+        Read-only Phase 2 support: the intelligence layer reconstructs
+        verified broker outcomes from this evidence without ever writing it.
+        """
+        stmt = select(m.BrokerObservation)
+        if kind is not None:
+            stmt = stmt.where(m.BrokerObservation.kind == kind)
+        stmt = stmt.order_by(m.BrokerObservation.account_key,
+                             m.BrokerObservation.kind,
+                             m.BrokerObservation.record_key)
+        return list(self.session.scalars(
+            stmt.execution_options(populate_existing=True)))
+
     def broker_dashboard_rows(self, account: str | None, limit: int) -> dict:
         """Read bounded account evidence and its watermark, without polling MT5."""
         table = m.BrokerObservation
@@ -636,8 +651,16 @@ class Repository:
                 "positions": positions, "issues": issues}
 
     def save_broker_observations(self, checked_at: datetime, *, account: str | None,
-                                 entries: dict, error: str = "") -> None:
-        """Publish one pass atomically. An outage or stale pass cannot erase facts."""
+                                 entries: dict, error: str = "",
+                                 trade_mode: int | None = None) -> None:
+        """Publish one pass atomically. An outage or stale pass cannot erase facts.
+
+        ``trade_mode`` (Phase 2 Task 3) is the broker-reported raw
+        ACCOUNT_TRADE_MODE_* int for the polled account, or None when the
+        terminal did not report one - null in the poll evidence means
+        *unknown*, never a guessed classification. It is stored only in the
+        poll row's details; no existing field changes meaning.
+        """
         poll_key = ("", "poll", "terminal")
         with self.risk_transaction():
             poll = self.session.get(m.BrokerObservation, poll_key, populate_existing=True)
@@ -645,7 +668,8 @@ class Repository:
                 return
             updates = {} if error else dict(entries)
             updates[poll_key] = {"state": "UNAVAILABLE" if error else "OBSERVED",
-                                 "account_key": account, "error": error}
+                                 "account_key": account, "error": error,
+                                 "trade_mode": trade_mode}
             changed_references = set()
             for key, details in updates.items():
                 row = self.session.get(m.BrokerObservation, key, populate_existing=True)
@@ -725,6 +749,24 @@ class Repository:
         self.append_execution_event(trace, stage, subject=subject, reason=reason, evidence=evidence,
                                     occurred_at_utc=checked_at, broker_reference=trace.broker_reference)
 
+    def trades_by_ids(self, ids) -> dict[int, m.Trade]:
+        """Bulk trade lookup by primary key (Phase 2 read layer)."""
+        wanted = [int(i) for i in ids]
+        if not wanted:
+            return {}
+        rows = self.session.scalars(
+            select(m.Trade).where(m.Trade.id.in_(wanted))).all()
+        return {row.id: row for row in rows}
+
+    def signals_by_ids(self, ids) -> dict[int, m.Signal]:
+        """Bulk signal lookup by primary key (Phase 2 read layer)."""
+        wanted = [int(i) for i in ids]
+        if not wanted:
+            return {}
+        rows = self.session.scalars(
+            select(m.Signal).where(m.Signal.id.in_(wanted))).all()
+        return {row.id: row for row in rows}
+
     def recent_trades(self, limit: int = 100) -> list[m.Trade]:
         rows = self.session.execute(
             select(m.Trade).order_by(m.Trade.id.desc()).limit(limit)
@@ -772,6 +814,20 @@ class Repository:
         row.bars_held = max(1, int(bars_held))
         self.session.commit()
         return row
+
+    def execution_attempts_by_reason(self, reasons) -> list[tuple[m.Trade, m.Signal | None]]:
+        """All execution attempts carrying any of `reasons`, with their signal.
+
+        Read-only Phase 2 support, ordered by trade id so normalization -
+        including duplicate detection - is deterministic. The signal side is
+        a LEFT JOIN: attempts whose signal row is gone surface with ``None``
+        instead of disappearing, so the caller can account for them.
+        """
+        stmt = (select(m.Trade, m.Signal)
+                .outerjoin(m.Signal, m.Trade.signal_id == m.Signal.id)
+                .where(m.Trade.reason.in_(list(reasons)))
+                .order_by(m.Trade.id))
+        return list(self.session.execute(stmt).all())
 
     def model_performance(self, model: str) -> dict[str, int | float]:
         """Independent persisted signal and paper-performance statistics."""
@@ -897,6 +953,18 @@ class Repository:
             .order_by(m.BacktestTrade.entry_time_utc.asc())
         ).scalars().all()
         return list(rows)
+
+    def all_backtest_trade_rows(self) -> list[tuple[m.Backtest, m.BacktestTrade]]:
+        """Every backtest trade with its parent run, deterministic order.
+
+        Read-only Phase 2 support. Model attribution is *not* resolved here:
+        it lives in each run's ``params_json`` and legacy runs may lack it -
+        the intelligence layer labels those unattributed, never guesses.
+        """
+        stmt = (select(m.Backtest, m.BacktestTrade)
+                .join(m.BacktestTrade, m.BacktestTrade.backtest_id == m.Backtest.id)
+                .order_by(m.Backtest.id, m.BacktestTrade.id))
+        return list(self.session.execute(stmt).all())
 
     # ------------------------------------------------------------------ #
     # System events

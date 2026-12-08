@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+{% block title %}Performance Intelligence — 3rader Console{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Performance Intelligence</h1>
+    <p class="page-sub">Evidence-based results per model, asset and session. Paper,
+      broker and backtest results are kept separate and never merged; a result is
+      only as strong as its trade count says it is.</p>
+  </div>
+</div>
+
+{# Filters drive the Task 6 API (see performance.js). Dates are NY-clock calendar
+   dates, matching every other date field in the console. #}
+<form class="filter-bar mb-3" id="perf-filters">
+  <div>
+    <label class="form-label d-block" for="f-date-from">From (NY date)</label>
+    <input type="date" id="f-date-from" class="form-control form-control-sm">
+  </div>
+  <div>
+    <label class="form-label d-block" for="f-date-to">To (NY date)</label>
+    <input type="date" id="f-date-to" class="form-control form-control-sm">
+  </div>
+  <div>
+    <label class="form-label d-block" for="f-model">Model</label>
+    <select id="f-model" class="form-select form-select-sm">
+      <option value="">All models</option>
+      {% for model in ['MODEL_1', 'MODEL_2', 'MODEL_3'] %}
+      <option value="{{ model }}">{{ model | replace('_', ' ') }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div>
+    <label class="form-label d-block" for="f-environment">Source</label>
+    <select id="f-environment" class="form-select form-select-sm">
+      <option value="">All sources</option>
+      <option value="paper">Paper — simulated fills</option>
+      <option value="broker">Broker — observed</option>
+      <option value="backtest">Backtest — simulated</option>
+    </select>
+  </div>
+  <div>
+    <label class="form-label d-block" for="f-asset">Asset</label>
+    <select id="f-asset" class="form-select form-select-sm">
+      <option value="">All assets</option>
+      {% for a in assets %}
+      <option value="{{ a.name }}">{{ a.name }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div>
+    <label class="form-label d-block" for="f-session">Session</label>
+    <select id="f-session" class="form-select form-select-sm">
+      <option value="">All sessions</option>
+      {% for s in sessions %}
+      <option value="{{ s.key }}">{{ s.label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="ms-auto d-flex gap-2 align-items-end">
+    <button type="button" class="btn btn-sm btn-outline-secondary" id="perf-reset">Reset filters</button>
+  </div>
+</form>
+<p class="perf-note mb-2" id="perf-active">Showing all records.</p>
+<p class="perf-note mb-3" id="perf-status" role="status">Loading…</p>
+
+<div class="alert alert-danger d-none" id="perf-error" role="alert">
+  <span id="perf-error-text">Performance data could not be loaded.</span>
+  <button type="button" class="btn btn-sm btn-outline-light ms-2" id="perf-retry">Retry</button>
+</div>
+
+<section class="card mb-4">
+  <div class="card-header">Overall performance by model and source</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-model-table">
+      <thead><tr>
+        <th>Model</th><th>Source</th><th>Trades (W / L / BE)</th><th>Win rate</th>
+        <th>Total R</th><th>Profit factor</th><th>Expectancy</th><th>Avg achieved R</th>
+        <th>Max drawdown R</th><th>Cumulative R</th><th>Sample</th>
+      </tr></thead>
+      <tbody><tr><td colspan="11" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card-footer perf-note">Paper results are simulated fills, backtests are
+    historical simulations — neither is broker performance. Broker rows are proven
+    closed positions from observed deal evidence.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Asset intelligence — model × asset</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-asset-table">
+      <thead><tr>
+        <th>Model</th><th>Asset</th><th>Source</th><th>Trades</th><th>Win rate</th>
+        <th>Total R</th><th>Profit factor</th><th>Expectancy</th><th>Sample</th>
+      </tr></thead>
+      <tbody><tr><td colspan="9" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Session intelligence — model × session</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-session-table">
+      <thead><tr>
+        <th>Model</th><th>Session</th><th>Source</th><th>Trades</th><th>Win rate</th>
+        <th>Total R</th><th>Profit factor</th><th>Max drawdown R</th><th>Sample</th>
+      </tr></thead>
+      <tbody><tr><td colspan="9" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Broker monetary results</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-money-table">
+      <thead><tr>
+        <th>Model</th><th>Positions with complete money evidence</th><th>Gross profit</th>
+        <th>Commission</th><th>Swap</th><th>Fees</th><th>Net result</th><th>Coverage</th>
+      </tr></thead>
+      <tbody><tr><td colspan="8" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card-footer perf-note">Money is summed from broker-reported deal fields
+    only where every deal of a position reported all four; incomplete evidence is
+    shown as unavailable, never as zero. Amounts are in the broker account currency.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Data quality &amp; diagnostics</div>
+  <div class="card-body">
+    <ul class="mb-0" id="perf-diagnostics">
+      <li class="perf-note">Loading…</li>
+    </ul>
+  </div>
+</section>
+
+<script id="perf-sessions" type="application/json">{{ sessions | tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/performance.js') }}"></script>
+{% endblock %}

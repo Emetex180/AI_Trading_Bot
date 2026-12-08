@@ -636,6 +636,24 @@ def create_app(settings: Settings | None = None,
             assets_enabled=sum(1 for a in registry if a["enabled"]),
         )
 
+    @app.get("/console/performance")
+    @_console_only
+    def performance_page():
+        """Phase 2 performance intelligence shell.
+
+        Renders no performance figures itself: the browser loads them from
+        the read-only ``/api/performance*`` endpoints (Task 6), so the page
+        and the API can never disagree about a number. Only the filter
+        vocabularies (registry assets, core session labels) come from here.
+        """
+        from trading.sessions import CORE_SESSIONS
+
+        return render_template(
+            "performance.html",
+            assets=asset_choices(cfg, g.repo),
+            sessions=[{"key": w.key, "label": w.label} for w in CORE_SESSIONS],
+        ), 200, {"Cache-Control": "no-store"}
+
     @app.get("/health")
     def health():
         """Liveness probe. Deliberately public and deliberately thin.

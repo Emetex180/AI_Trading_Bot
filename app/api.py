@@ -27,7 +27,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from config import Settings
 from trading import time_utils as tu
+from trading.aggregation import build_report
 from trading.execution_monitoring import execution_monitoring_report
+from trading.intelligence import KNOWN_MODELS
 from trading.risk_limits import RiskUnavailable, configured_limits, validate_limits
 
 from .auth import admin_required, csrf_token, current_user, require_csrf
@@ -108,6 +110,110 @@ def _risk_json(cfg, repo) -> dict:
                     "time_utc": stamp(row.claim_at_utc)} for row in claims],
                 recent_events=[{"message": event.message,
                     "time_utc": stamp(event.event_time_utc)} for event in events])
+
+
+#: Human-readable source identification per environment (Task 7 §3B/§4D).
+_PERFORMANCE_SOURCE_LABELS = {
+    "paper": "Paper trading — simulated fills",
+    "broker": "Broker — broker-observed closed positions",
+    "backtest": "Backtest — historical strategy simulation",
+}
+
+_PERFORMANCE_ENVIRONMENTS = ("paper", "broker", "backtest")
+
+
+def _performance_metrics_json(metrics) -> dict:
+    """Task 1 metric set as JSON; ``None`` stays null (unavailable != zero)."""
+    return {
+        "n_trades": metrics.n_trades,
+        "wins": metrics.wins,
+        "losses": metrics.losses,
+        "breakevens": metrics.breakevens,
+        "sample_label": metrics.sample_label,
+        "win_rate": metrics.win_rate,
+        "gross_profit_r": metrics.gross_profit_r,
+        "gross_loss_r": metrics.gross_loss_r,
+        "total_r": metrics.total_r,
+        "profit_factor": metrics.profit_factor,
+        "expectancy_r": metrics.expectancy_r,
+        "avg_win_r": metrics.avg_win_r,
+        "avg_loss_r": metrics.avg_loss_r,
+        "avg_achieved_r": metrics.avg_achieved_r,
+        "payoff_ratio": metrics.payoff_ratio,
+        "max_drawdown_r": metrics.max_drawdown_r,
+        "longest_win_streak": metrics.longest_win_streak,
+        "longest_loss_streak": metrics.longest_loss_streak,
+        "equity_curve": [[(ts.isoformat() + "Z") if ts else None, value]
+                         for ts, value in metrics.equity_curve],
+    }
+
+
+def _performance_group_json(group) -> dict:
+    money = group.money
+    return {
+        "environment": group.environment,
+        # Explicit source identification (Phase 2 Task 7 §3B): paper and
+        # backtest results are simulations and must never be readable as
+        # broker performance; broker account type stays unclassified.
+        "source_label": _PERFORMANCE_SOURCE_LABELS.get(
+            group.environment, group.environment),
+        "model": group.model,
+        "asset": group.asset,
+        "session_key": group.session_key,
+        "metrics": _performance_metrics_json(group.metrics),
+        "money": None if money is None else {
+            "n_positions": money.n_positions,
+            "n_positions_total": money.n_positions_total,
+            "gross_profit": money.gross_profit,
+            "commission": money.commission,
+            "swap": money.swap,
+            "fee": money.fee,
+            "net": money.net,
+            "unavailable_reason": money.unavailable_reason,
+        },
+    }
+
+
+def _performance_diagnostics_json(diagnostics) -> dict:
+    return {
+        "considered_by_environment": diagnostics.considered_by_environment,
+        "records_by_environment": diagnostics.records_by_environment,
+        "exclusions_by_environment": {
+            env: [{"reason": item.reason, "count": item.count} for item in items]
+            for env, items in diagnostics.exclusions_by_environment.items()},
+        "legacy_backtest_records": diagnostics.legacy_backtest_records,
+        "missing_model_attribution": diagnostics.missing_model_attribution,
+        "missing_asset_attribution": diagnostics.missing_asset_attribution,
+        "missing_session_attribution": diagnostics.missing_session_attribution,
+        "broker_money_complete": diagnostics.broker_money_complete,
+        "broker_money_incomplete": diagnostics.broker_money_incomplete,
+        "date_filtered_out": diagnostics.date_filtered_out,
+    }
+
+
+def _performance_bounds():
+    """``?date_from``/``?date_to`` (NY dates) -> half-open UTC range for Task 5.
+
+    A bare end date covers its whole NY day (parsed to 23:59, +1 minute for
+    the half-open range), matching every other dashboard date field.
+    Returns ``(date_from, date_to, error_response)``; error is a ready
+    ``(response, 400)`` tuple or ``None``.
+    """
+    date_from = date_to = None
+    raw_from = (request.args.get("date_from") or "").strip()
+    raw_to = (request.args.get("date_to") or "").strip()
+    if raw_from:
+        date_from, _why = _parse_ny_bound(raw_from, end_of_day=False)
+        if date_from is None:
+            return None, None, (jsonify(ok=False, reason="invalid_date_from"), 400)
+    if raw_to:
+        parsed_to, _why = _parse_ny_bound(raw_to, end_of_day=True)
+        if parsed_to is None:
+            return None, None, (jsonify(ok=False, reason="invalid_date_to"), 400)
+        date_to = parsed_to + timedelta(minutes=1)
+    if date_from is not None and date_to is not None and date_to <= date_from:
+        return None, None, (jsonify(ok=False, reason="invalid_range"), 400)
+    return date_from, date_to, None
 
 
 def _parse_int(raw, *, default, minimum: int, maximum: int) -> int | None:
@@ -721,6 +827,83 @@ def register_api(app) -> None:
             g.repo.session.rollback()
             return jsonify(available=False, reason="execution_journal_unavailable"), 503, headers
         return jsonify(available=True, **report), 200, headers
+
+    def _performance_payload(kind: str):
+        """Shared read-only body for the Phase 2 performance endpoints.
+
+        One Task 5 build per request; ``model``/``environment`` (and the
+        view's own ``asset``/``session``) are exact-match presentation
+        filters over the returned groups - aggregation itself is never
+        duplicated or altered here. Environments stay separate groups.
+        """
+        headers = {"Cache-Control": "no-store"}
+        date_from, date_to, error = _performance_bounds()
+        if error is not None:
+            response, status = error
+            return response, status, headers
+        try:
+            report = build_report(g.repo, date_from=date_from, date_to=date_to)
+        except SQLAlchemyError:
+            g.repo.session.rollback()
+            return jsonify(available=False, reason="performance_unavailable"), 503, headers
+        except ValueError:
+            return jsonify(ok=False, reason="invalid_range"), 400, headers
+
+        groups = {"model": report.model_groups, "asset": report.asset_groups,
+                  "session": report.session_groups}[kind]
+        filters = {
+            "date_from": (date_from.isoformat() + "Z") if date_from else None,
+            "date_to": (date_to.isoformat() + "Z") if date_to else None,
+        }
+
+        def wanted(name):
+            value = (request.args.get(name) or "").strip()
+            filters[name] = value or None
+            return value or None
+
+        model = wanted("model")
+        environment = wanted("environment")
+        # Unsupported values are caller errors (400); valid values that match
+        # nothing simply yield empty groups below (Task 7 §3A).
+        if model is not None and model not in KNOWN_MODELS:
+            return jsonify(ok=False, reason="invalid_model"), 400, headers
+        if environment is not None and environment not in _PERFORMANCE_ENVIRONMENTS:
+            return jsonify(ok=False, reason="invalid_environment"), 400, headers
+        asset = wanted("asset") if kind == "asset" else None
+        session = wanted("session") if kind == "session" else None
+        # Uniform echo shape on every endpoint: inapplicable filters read null.
+        filters.setdefault("asset", None)
+        filters.setdefault("session", None)
+
+        def keep(group) -> bool:
+            return ((model is None or group.model == model)
+                    and (environment is None or group.environment == environment)
+                    and (asset is None or group.asset == asset)
+                    and (session is None or group.session_key == session))
+
+        return (jsonify(available=True,
+                        groups=[_performance_group_json(g) for g in groups if keep(g)],
+                        diagnostics=_performance_diagnostics_json(report.diagnostics),
+                        filters=filters),
+                200, headers)
+
+    @app.get("/api/performance")
+    @admin_required
+    def api_performance():
+        """Overall model performance by environment (Phase 2, Task 6)."""
+        return _performance_payload("model")
+
+    @app.get("/api/performance/assets")
+    @admin_required
+    def api_performance_assets():
+        """Model x asset performance by environment (Phase 2, Task 6)."""
+        return _performance_payload("asset")
+
+    @app.get("/api/performance/sessions")
+    @admin_required
+    def api_performance_sessions():
+        """Model x session performance by environment (Phase 2, Task 6)."""
+        return _performance_payload("session")
 
     @app.get("/api/status")
     @admin_required

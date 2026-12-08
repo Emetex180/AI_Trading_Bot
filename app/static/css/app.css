@@ -1084,3 +1084,30 @@ input[type="number"] {
     transition-duration: .01ms !important;
   }
 }
+
+/* --------------------------------------------------------------------------
+   15. Performance intelligence (Phase 2, Task 7)
+
+   Thin additions over the shared tokens/components above: sparkline-sized
+   equity-curve cells, muted explanatory notes, and raw diagnostics codes.
+   -------------------------------------------------------------------------- */
+.perf-chart {
+  position: relative;
+  width: 190px;
+  height: 56px;
+}
+
+.perf-note {
+  color: var(--c-text-dim);
+  font-size: .875rem;
+}
+
+.perf-code {
+  color: var(--c-text-faint);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: .78rem;
+}
+
+#perf-diagnostics li {
+  margin-bottom: .35rem;
+}

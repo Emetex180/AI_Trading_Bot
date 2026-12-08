@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
+from math import isfinite
 
 from config import Settings, get_settings
 from scanner import AssetScanner
@@ -19,15 +21,23 @@ from trading.model2_simple import SimplifiedModel2Strategy
 
 
 class Model2PaperExecutor(Executor):
-    """Record a skipped paper intent; never invoke the broker funnel."""
+    """Record a skipped paper intent; never invoke the broker funnel.
+
+    Mirrors ``Model3PaperExecutor``: the attempt enters the paper lifecycle
+    as OPEN so the scanner can settle it later against closed candles.
+    (Rows recorded before this lifecycle existed keep ``outcome=''`` and are
+    never retroactively settled - no fabricated outcomes.)
+    """
 
     REASON = "model2_paper_forward_test_no_broker_order"
 
     def execute(self, signal, *, symbol=None, equity=None):
-        return self._skipped(signal, symbol, 0.0, self.REASON, tu.now_utc())
+        result = self._skipped(signal, symbol, 0.0, self.REASON, tu.now_utc())
+        return replace(result, outcome="OPEN")
 
     def _send(self, signal, symbol, lots, now):
-        return self._skipped(signal, symbol, 0.0, self.REASON, now)
+        result = self._skipped(signal, symbol, 0.0, self.REASON, now)
+        return replace(result, outcome="OPEN")
 
     def _order_send(self, symbol, signal, lots):  # pragma: no cover - safety sentinel
         raise AssertionError("Model 2 paper executor cannot call broker order_send")
@@ -61,6 +71,13 @@ class Model2PaperScanner(AssetScanner):
             snapshot = json.loads(rows[0].message)
             self.engine.restore_consumption(snapshot)
             self._state_signature = self._semantic_signature(snapshot)
+        # Persisted OPEN paper positions are restored with the scanner (the
+        # Model 3 paper pattern). Warm-up candles then settle anything that
+        # reached SL/TP while this process was offline. Rows recorded before
+        # the paper lifecycle existed (outcome='') are not restored and are
+        # never retroactively settled.
+        self._paper_positions = self.repo.open_paper_trades(
+            model=self.MODEL, asset=self.asset.name)
 
     @staticmethod
     def _semantic_signature(snapshot: dict) -> str:
@@ -79,13 +96,76 @@ class Model2PaperScanner(AssetScanner):
         self._state_signature = signature
 
     def warm(self, candles) -> None:
-        super().warm(candles)
+        """Settle restored positions, then rebuild strategy state per candle."""
+        for candle in sorted(candles, key=lambda c: c.t_utc):
+            self._settle_paper_positions(candle)
+            self.engine.feed(candle)  # historical signals remain discarded
         self._persist_paper_state()
 
     def step(self, candles) -> int:
-        handled = super().step(candles)
+        """Settle prior positions, then process each newly closed M1 candle."""
+        handled = 0
+        for candle in sorted(candles, key=lambda c: c.t_utc):
+            self._settle_paper_positions(candle)
+            for signal in self.engine.feed(candle):
+                if self._on_signal(signal):
+                    handled += 1
         self._persist_paper_state()
         return handled
+
+    def _on_signal(self, signal) -> bool:
+        handled = super()._on_signal(signal)
+        if handled:
+            # ``AssetScanner`` has persisted both the signal and its OPEN paper
+            # attempt by this point. Refresh only on a new entry, not every M1.
+            self._paper_positions = self.repo.open_paper_trades(
+                model=self.MODEL, asset=self.asset.name)
+        return handled
+
+    def _settle_paper_positions(self, candle) -> None:
+        """Apply the existing conservative closed-candle SL/TP fill rule.
+
+        Identical to Model 3 paper settlement: entry is a candle/quote event,
+        so only a later closed M1 candle is eligible; if one candle touches
+        both boundaries, SL wins. A candle without finite high/low is invalid
+        price evidence - nothing settles and nothing is fabricated. Settled
+        rows leave the open set here and ``close_paper_trade`` additionally
+        refuses to settle anything already closed, so a trade can never be
+        settled twice.
+        """
+        if not (isfinite(candle.high) and isfinite(candle.low)):
+            return
+        remaining = []
+        for trade, signal in self._paper_positions:
+            if candle.t_utc <= signal.entry_time_utc:
+                remaining.append((trade, signal))
+                continue
+
+            if trade.direction == "buy":
+                sl_hit = candle.low <= trade.sl
+                tp_hit = candle.high >= trade.tp
+            else:
+                sl_hit = candle.high >= trade.sl
+                tp_hit = candle.low <= trade.tp
+
+            if not sl_hit and not tp_hit:
+                remaining.append((trade, signal))
+                continue
+
+            outcome = "LOSS" if sl_hit else "WIN"
+            exit_price = trade.sl if sl_hit else trade.tp
+            pnl_r = -1.0 if sl_hit else float(signal.rr)
+            bars_held = max(
+                1, int((candle.t_utc - signal.entry_time_utc).total_seconds() // 60))
+            closed = self.repo.close_paper_trade(
+                trade.id, outcome=outcome, exit_price=exit_price,
+                exit_time_utc=candle.t_utc, pnl_r=pnl_r,
+                bars_held=bars_held)
+            if closed is not None:
+                self._strategy_log(
+                    f"[{self.asset.name}] Model 2 paper trade {outcome} "
+                    f"at {exit_price:g} after {bars_held} M1 bar(s)")
+        self._paper_positions = remaining
 
     def feed_quote(self, quote: dict, *, now_utc: datetime | None = None) -> int:
         if not self.live_quotes:

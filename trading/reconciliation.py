@@ -47,6 +47,17 @@ def _number(value, *, minimum=None):
     return float(value)
 
 
+def _account_trade_mode(info):
+    """Raw broker ACCOUNT_TRADE_MODE_* int, or None when not reported.
+
+    Phase 2 Task 3 capture: stored verbatim in poll evidence. Never mapped
+    to demo/live labels here, and never guessed when the terminal account
+    object carried no such field (uncertainty preserved as null).
+    """
+    value = getattr(info, "trade_mode", None)
+    return value if type(value) is int else None
+
+
 def _stamp(raw, field):
     msec = getattr(raw, field + "_msc", None)
     seconds = getattr(raw, field, None)
@@ -78,12 +89,20 @@ def _order(raw):
 def _deal(raw):
     if getattr(raw, "type", None) not in (0, 1):  # cash adjustments are not fills
         return None
+    # Broker-reported monetary fields, captured verbatim (Phase 2 Task 3).
+    # Missing/non-finite reports stay None (JSON null) via _number: absence
+    # must remain distinguishable from a genuine 0.0, and no value is ever
+    # derived, converted or rounded. Older terminals may lack `fee`.
     return {"ticket": _id(raw, "ticket"), "order": _id(raw, "order"),
             "position": _id(raw, "position_id"), "symbol": _symbol(raw),
             "direction": _side(raw.type), "entry": getattr(raw, "entry", None),
             "volume": _number(getattr(raw, "volume", None), minimum=0),
             "price": _number(getattr(raw, "price", None)), "broker_time_msc": _stamp(raw, "time"),
-            "comment": getattr(raw, "comment", ""), "magic": getattr(raw, "magic", None)}
+            "comment": getattr(raw, "comment", ""), "magic": getattr(raw, "magic", None),
+            "profit": _number(getattr(raw, "profit", None)),
+            "commission": _number(getattr(raw, "commission", None)),
+            "swap": _number(getattr(raw, "swap", None)),
+            "fee": _number(getattr(raw, "fee", None))}
 
 
 def _position(raw):
@@ -110,6 +129,24 @@ def _index(rows, normalize, key="ticket"):
 
 def _public(row):
     return {k: v for k, v in row.items() if k not in {"magic", "comment"}}
+
+
+def _position_deals(deals):
+    """Every deal fact known for one position, in deterministic order.
+
+    Phase 2 Task 3: each deal keeps its own broker-reported monetary fields
+    (captured in :func:`_deal`), so a position closed through several deals
+    retains per-deal evidence - no later consumer has to (or may) treat the
+    single closing deal as the whole position result.
+    """
+    def key(deal):
+        try:
+            ticket = int(deal.get("ticket"))
+        except (TypeError, ValueError):
+            ticket = 0
+        return (deal.get("broker_time_msc") or 0, ticket)
+
+    return [_public(deal) for deal in sorted(deals, key=key)]
 
 
 def _merge_deals(target, rows):
@@ -159,9 +196,11 @@ class BrokerReconciler:
     def run(self) -> str:
         """Collect broker evidence without a SQLite writer lock; publish once."""
         now, account, error = tu.now_utc(), None, ""
-        entries = {}
+        entries, trade_mode = {}, None
         try:
-            account = account_key(self.client.account_info())
+            info = self.client.account_info()
+            account = account_key(info)
+            trade_mode = _account_trade_mode(info)
             entries = self._compare(account, history_start(now), now)
             if account_key(self.client.account_info()) != account:
                 raise MT5Error("Broker account changed during reconciliation")
@@ -172,7 +211,8 @@ class BrokerReconciler:
             error = str(exc)
         except Exception as exc:
             error = f"Broker evidence unavailable ({type(exc).__name__})"
-        self.repo.save_broker_observations(now, account=account, entries=entries, error=error)
+        self.repo.save_broker_observations(now, account=account, entries=entries,
+                                            error=error, trade_mode=trade_mode)
         return error
 
     def _compare(self, account, since, now):
@@ -414,7 +454,9 @@ class BrokerReconciler:
                     issues.add("position_volume_mismatch_or_incomplete_history")
                 if net and active["direction"] != ("buy" if net > 0 else "sell"):
                     issues.add("position_direction_mismatch_or_incomplete_history")
-            return {"state": "OPEN", "last_open": active, "links": matched, "issues": sorted(issues)}
+            return {"state": "OPEN", "last_open": active,
+                    "deals": _position_deals(deals),
+                    "links": matched, "issues": sorted(issues)}
 
         if book is not None:
             net, _, last, checkpoint_ok, first = book
@@ -428,7 +470,9 @@ class BrokerReconciler:
                 issues.discard("position_missing_without_close_evidence")
                 issues.discard("position_history_incomplete")
                 return {"state": "CLOSED", "last_open": last_open, "closing_deal": _public(last),
+                        "deals": _position_deals(deals),
                         "links": matched, "issues": sorted(issues)}
         issues.add("position_missing_without_close_evidence")
         return {"state": "MISSING_UNVERIFIED", "last_open": last_open,
+                "deals": _position_deals(deals),
                 "links": matched, "issues": sorted(issues)}
