@@ -58,11 +58,13 @@
     </select>
   </div>
   <div class="ms-auto d-flex gap-2 align-items-end">
+    <button type="button" class="btn btn-sm btn-outline-secondary" id="perf-apply">Apply Filters</button>
     <button type="button" class="btn btn-sm btn-outline-secondary" id="perf-reset">Reset filters</button>
   </div>
 </form>
 <p class="perf-note mb-2" id="perf-active">Showing all records.</p>
 <p class="perf-note mb-3" id="perf-status" role="status">Loading…</p>
+<p class="perf-note mb-2" id="perf-updated">Last updated: never</p>
 
 <div class="alert alert-danger d-none" id="perf-error" role="alert">
   <span id="perf-error-text">Performance data could not be loaded.</span>

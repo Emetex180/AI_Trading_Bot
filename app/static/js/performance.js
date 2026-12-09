@@ -10,8 +10,6 @@
 (function () {
   "use strict";
 
-  var DEBOUNCE_MS = 250;
-
   var controls = {
     dateFrom: document.getElementById("f-date-from"),
     dateTo: document.getElementById("f-date-to"),
@@ -24,6 +22,8 @@
   var activeEl = document.getElementById("perf-active");
   var errorBox = document.getElementById("perf-error");
   var errorText = document.getElementById("perf-error-text");
+  var updatedEl = document.getElementById("perf-updated");
+  var applyBtn = document.getElementById("perf-apply");
   var sessionLabels = {};
   try {
     JSON.parse(document.getElementById("perf-sessions").textContent).forEach(function (s) {
@@ -67,7 +67,6 @@
 
   var charts = [];
   var controller = null;
-  var timer = null;
 
   // ------------------------------------------------------------------ fmt --
   function el(tag, text, className) {
@@ -98,6 +97,16 @@
   }
   function pct(rate) {
     return rate === null || rate === undefined ? "—" : (Number(rate) * 100).toFixed(1) + "%";
+  }
+
+  /* Format epoch ms as a New York wall-clock string "YYYY-MM-DD HH:MM", matching
+   * the convention used elsewhere in the console (e.g. dashboard.js nyLabel).
+   * Uses window.ictUtc if available (set up by dashboard.js), otherwise falls
+   * back to UTC formatting. */
+  function formatNY(ms) {
+    var utc = window.ictUtc || {};
+    if (utc.label) return utc.label(ms);
+    return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
   }
 
   function sampleCell(row, metrics) {
@@ -384,6 +393,7 @@
     describeActive(filters);
     statusEl.textContent = "Loading performance…";
     errorBox.classList.add("d-none");
+    if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = "Applying…"; }
 
     Promise.all([
       fetchJson("/api/performance" + queryString(filters, null, null), signal),
@@ -397,28 +407,26 @@
       renderMoney(payloads[0]);
       renderDiagnostics(payloads[0]);
       statusEl.textContent = "";
+      if (updatedEl) {
+        var now = new Date();
+        updatedEl.textContent = "Last updated: " + formatNY(now.getTime());
+      }
+      if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = "Apply Filters"; }
     }).catch(function (err) {
       if (err && err.name === "AbortError") return;  // superseded by a newer load
       statusEl.textContent = "";
       errorText.textContent = "Performance data could not be loaded (" + err.message + ").";
       errorBox.classList.remove("d-none");
+      if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = "Apply Filters"; }
     });
   }
 
-  function schedule() {
-    clearTimeout(timer);
-    timer = setTimeout(load, DEBOUNCE_MS);
-  }
-
-  Object.keys(controls).forEach(function (key) {
-    controls[key].addEventListener("input", schedule);
-    controls[key].addEventListener("change", schedule);
-  });
   document.getElementById("perf-reset").addEventListener("click", function () {
     Object.keys(controls).forEach(function (k) { controls[k].value = ""; });
     load();
   });
   document.getElementById("perf-retry").addEventListener("click", load);
+  document.getElementById("perf-apply").addEventListener("click", load);
 
   load();
 })();
