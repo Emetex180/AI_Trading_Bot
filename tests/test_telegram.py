@@ -93,6 +93,17 @@ def test_ai_unavailable_flag_in_message():
     assert ALERT_ONLY_TAG in text
 
 
+def test_analyzed_without_score_formats_safely():
+    """Audit M-2: the Task 5 shim writes ANALYZED + verdict with
+    ai_score=None (D-e). Formatting such a signal must not raise, and
+    must not invent a score."""
+    text = format_signal_alert(_signal(
+        ai_status="ANALYZED", ai_decision="SUPPORTS", ai_score=None,
+        ai_confidence=None, ai_reasoning="consistent"))
+    assert "AI read: SUPPORTS" in text
+    assert "score" not in text.lower().split("ai read:")[1].splitlines()[0]
+
+
 # --------------------------------------------------------------------------- #
 # The ICT alert layout
 # --------------------------------------------------------------------------- #

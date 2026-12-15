@@ -1,0 +1,204 @@
+{% extends "base.html" %}
+{% block title %}Market Intelligence — 3rader Console{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Market Intelligence</h1>
+    <p class="page-sub">News, economic calendar, volatility context and the
+      advisory AI analysis attached to each signal. Intelligence explains the
+      market around a setup; it never approves, rejects, or changes a trade.</p>
+  </div>
+</div>
+
+<div class="alert alert-danger d-none" id="intel-error" role="alert">
+  <span id="intel-error-text">Intelligence data could not be loaded.</span>
+  <button type="button" class="btn btn-sm btn-outline-light ms-2" id="intel-retry">Retry</button>
+</div>
+
+<section class="card mb-4" id="intel-status-card">
+  <div class="card-header">Provider status &amp; collection</div>
+  <div class="card-body" id="intel-status-body">
+    <p class="perf-note mb-0">Loading…</p>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Signal analyses</div>
+  <div class="card-body">
+    <form class="filter-bar mb-3" id="intel-analysis-filters">
+      <div>
+        <label class="form-label d-block" for="ia-asset">Asset</label>
+        <select id="ia-asset" class="form-select form-select-sm">
+          <option value="">All assets</option>
+          {% for a in assets %}
+          <option value="{{ a.name }}">{{ a.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-model">Model</label>
+        <select id="ia-model" class="form-select form-select-sm">
+          <option value="">All models</option>
+          {% for model in ['MODEL_1', 'MODEL_2', 'MODEL_3'] %}
+          <option value="{{ model }}">{{ model | replace('_', ' ') }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-verdict">Verdict</label>
+        <select id="ia-verdict" class="form-select form-select-sm">
+          <option value="">Any verdict</option>
+          <option value="SUPPORTS">Supports</option>
+          <option value="CONFLICTS">Conflicts</option>
+          <option value="INCONCLUSIVE">Inconclusive</option>
+          <option value="UNAVAILABLE">Unavailable</option>
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-status">Status</label>
+        <select id="ia-status" class="form-select form-select-sm">
+          <option value="">Any status</option>
+          <option value="completed">Completed</option>
+          <option value="queued">Queued</option>
+          <option value="running">Running</option>
+          <option value="unavailable">Unavailable</option>
+          <option value="timeout">Timeout</option>
+          <option value="malformed">Malformed</option>
+          <option value="provider_disabled">Provider disabled</option>
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-date-from">Analysed from (UTC date)</label>
+        <input type="date" id="ia-date-from" class="form-control form-control-sm">
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-date-to">Analysed to (UTC date)</label>
+        <input type="date" id="ia-date-to" class="form-control form-control-sm">
+      </div>
+      <div class="ms-auto d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ia-apply">Apply Filters</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ia-reset">Reset filters</button>
+      </div>
+    </form>
+    <p class="perf-note mb-2" id="intel-analyses-note" role="status">Loading…</p>
+    <div class="table-responsive table-scroll">
+      <table class="table table-hover mb-0" id="intel-analyses-table">
+        <thead><tr>
+          <th>Signal</th><th>Asset</th><th>Model</th><th>Verdict</th><th>Status</th><th>Analysed (UTC)</th>
+        </tr></thead>
+        <tbody><tr><td colspan="6" class="empty-state">Loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <form class="filter-bar mt-3 mb-2" id="intel-signal-form">
+      <div>
+        <label class="form-label d-block" for="intel-signal-id">Signal ID</label>
+        <input type="number" id="intel-signal-id" class="form-control form-control-sm" min="1" placeholder="e.g. 42">
+      </div>
+      <div class="d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="intel-signal-load">Load analysis</button>
+      </div>
+    </form>
+    <div id="intel-detail">
+      <p class="perf-note mb-0">Select a row or enter a signal ID to read its analysis, evidence and unknowns.</p>
+    </div>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">News intelligence</div>
+  <div class="card-body">
+    <form class="filter-bar mb-3" id="intel-news-filters">
+      <div>
+        <label class="form-label d-block" for="in-asset">Asset</label>
+        <select id="in-asset" class="form-select form-select-sm">
+          <option value="">All assets</option>
+          {% for a in assets %}
+          <option value="{{ a.name }}">{{ a.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="in-since">Published within</label>
+        <select id="in-since" class="form-select form-select-sm">
+          <option value="1">Last hour</option>
+          <option value="24" selected>Last 24 hours</option>
+          <option value="168">Last 7 days</option>
+          <option value="720">Last 30 days</option>
+        </select>
+      </div>
+      <div class="d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="in-apply">Apply</button>
+      </div>
+    </form>
+    <div id="intel-news-list"><p class="perf-note mb-0">Loading…</p></div>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Economic calendar</div>
+  <div class="card-body">
+    <form class="filter-bar mb-3" id="intel-events-filters">
+      <div>
+        <label class="form-label d-block" for="ie-asset">Asset</label>
+        <select id="ie-asset" class="form-select form-select-sm">
+          <option value="">All assets</option>
+          {% for a in assets %}
+          <option value="{{ a.name }}">{{ a.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ie-apply">Apply</button>
+      </div>
+    </form>
+    <div id="intel-events-list"><p class="perf-note mb-0">Loading…</p></div>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Volatility conditions</div>
+  <div class="card-body">
+    <form class="filter-bar mb-3" id="intel-conditions-filters">
+      <div>
+        <label class="form-label d-block" for="ic-asset">Asset</label>
+        <select id="ic-asset" class="form-select form-select-sm">
+          <option value="">All assets</option>
+          {% for a in assets %}
+          <option value="{{ a.name }}">{{ a.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ic-apply">Apply</button>
+      </div>
+    </form>
+    <div class="table-responsive table-scroll">
+      <table class="table table-hover mb-0" id="intel-conditions-table">
+        <thead><tr>
+          <th>Asset</th><th>Volatility</th><th>Relative ATR (M5)</th><th>As of candle (UTC)</th><th>Computed (UTC)</th><th>Freshness</th>
+        </tr></thead>
+        <tbody><tr><td colspan="6" class="empty-state">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="card-footer perf-note">Latest snapshot per asset. Relative ATR is ATR(14)
+      divided by the trailing-100 median; bands are provisional context labels, never gates.</div>
+  </div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Provider runs</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="intel-runs-table">
+      <thead><tr>
+        <th>Provider</th><th>Kind</th><th>Started (UTC)</th><th>OK</th><th>Latency (ms)</th><th>Items</th><th>Error</th>
+      </tr></thead>
+      <tbody><tr><td colspan="7" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/intelligence.js') }}"></script>
+{% endblock %}

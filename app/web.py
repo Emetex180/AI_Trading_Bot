@@ -654,6 +654,22 @@ def create_app(settings: Settings | None = None,
             sessions=[{"key": w.key, "label": w.label} for w in CORE_SESSIONS],
         ), 200, {"Cache-Control": "no-store"}
 
+    @app.get("/console/intelligence")
+    @_console_only
+    def intelligence_page():
+        """Phase 3 market-intelligence shell (Task 7).
+
+        Like the performance shell, this renders no figures itself: the
+        browser loads them from the read-only ``/api/intelligence/*``
+        endpoints (Task 6), including operator-only provider diagnostics
+        that client serializers never receive. Only the asset vocabulary
+        comes from here.
+        """
+        return render_template(
+            "intelligence.html",
+            assets=asset_choices(cfg, g.repo),
+        ), 200, {"Cache-Control": "no-store"}
+
     @app.get("/health")
     def health():
         """Liveness probe. Deliberately public and deliberately thin.

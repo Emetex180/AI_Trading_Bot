@@ -48,6 +48,29 @@ class SendResult:
     ok: bool
     http_status: int | None = None
     error: str = ""
+    # Phase 3 Task 8 (additive): Telegram's message id for this destination,
+    # captured from `result.message_id` so the worker can later edit the
+    # original alert in place. `mirror_message_id` is the channel copy's id
+    # when `_deliver` mirrored the send. None when not captured/available.
+    message_id: int | None = None
+    mirror_message_id: int | None = None
+
+
+@dataclass(frozen=True)
+class EditResult:
+    """Outcome of one `editMessageText` attempt (Task 8).
+
+    `not_modified` (Telegram's "message is not modified") is reported as
+    `ok=True` — an idempotent success, since the message already carries
+    exactly the intended text. `retry_after` is Telegram's 429 backoff in
+    seconds when the API supplied one.
+    """
+
+    ok: bool
+    http_status: int | None = None
+    error: str = ""
+    retry_after: float | None = None
+    not_modified: bool = False
 
 
 def _transport_telegram(bot_token: str, chat_id: str, text: str,
@@ -66,7 +89,49 @@ def _transport_telegram(bot_token: str, chat_id: str, text: str,
     if not body.get("ok"):
         return SendResult(ok=False, http_status=resp.status_code,
                           error=f"telegram_api:{body.get('description', 'unknown')}")
-    return SendResult(ok=True, http_status=resp.status_code)
+    result = body.get("result") or {}
+    message_id = result.get("message_id")
+    return SendResult(ok=True, http_status=resp.status_code,
+                      message_id=message_id if isinstance(message_id, int) else None)
+
+
+def _transport_telegram_edit(bot_token: str, chat_id, message_id: int, text: str,
+                             timeout: float) -> EditResult:
+    """POST to the Telegram Bot API editMessageText endpoint (Task 8).
+
+    Plain text (no parse_mode), matching sendMessage: caller text is never
+    interpreted as markup. Parses the 429 `retry_after` and treats
+    "message is not modified" as idempotent success.
+    """
+    url = f"https://api.telegram.org/bot{bot_token}/editMessageText"
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+               "disable_web_page_preview": True}
+    try:
+        resp = requests.post(url, json=payload, timeout=timeout)
+    except Exception as exc:
+        return EditResult(ok=False, error=f"transport_error:{type(exc).__name__}")
+    try:
+        body = resp.json() or {}
+    except Exception:
+        return EditResult(ok=False, http_status=resp.status_code,
+                          error=f"telegram_http_{resp.status_code}")
+    if body.get("ok"):
+        return EditResult(ok=True, http_status=resp.status_code)
+    description = str(body.get("description") or "")
+    if "message is not modified" in description:
+        return EditResult(ok=True, http_status=resp.status_code,
+                          not_modified=True)
+    retry_after = None
+    parameters = body.get("parameters") or {}
+    raw_retry = parameters.get("retry_after")
+    if isinstance(raw_retry, (int, float)) and not isinstance(raw_retry, bool):
+        retry_after = float(raw_retry)
+    elif resp.status_code == 429:
+        retry_after = 1.0
+    return EditResult(
+        ok=False, http_status=int(body.get("error_code") or resp.status_code),
+        error=f"telegram_api:{description[:200] or 'unknown'}",
+        retry_after=retry_after)
 
 
 def _price(value: float | None, digits: int) -> str:
@@ -196,7 +261,8 @@ def _model2_sequence(signal: Signal) -> list[str]:
     ]
 
 
-def format_signal_alert(signal: Signal) -> str:
+def format_signal_alert(signal: Signal, *, bulletin: str | None = None,
+                        intel_block: str | None = None) -> str:
     """Human-readable alert text for a signal (alert-only, no execution wording).
 
     Carries everything needed to judge the setup without opening the dashboard:
@@ -204,6 +270,13 @@ def format_signal_alert(signal: Signal) -> str:
     its timeframes, the entry/stop/target levels, the risk and reward in price
     points, the reward:risk ratio, the liquidity target and the strength of the
     liquidity the setup was built on, and the efficiency score.
+
+    Phase 3 Task 8: `bulletin` (deterministic market context) and
+    `intel_block` (pending/completed intelligence presentation) may be
+    supplied explicitly or via the scanner-set `signal._intel_bulletin` /
+    `signal._intel_block` attributes. When `intel_block` is given it replaces
+    the legacy AI overlay section entirely (the edited message must not show
+    both); with neither given, output is byte-identical to the legacy format.
     """
     emoji = "🟢 BUY" if signal.direction == "buy" else "🔴 SELL"
     d = signal.digits
@@ -275,18 +348,44 @@ def format_signal_alert(signal: Signal) -> str:
         lines.append(f"Macro window:        {signal.macro}")
 
     # AI overlay is advisory; show it when present, flag it when missing.
-    if signal.ai_status == "ANALYZED" and signal.ai_decision:
+    # Phase 3 Task 8: an explicit intelligence block (pending at send time,
+    # completed/unavailable at edit time) replaces this legacy section.
+    if bulletin is None:
+        bulletin = getattr(signal, "_intel_bulletin", None)
+    if intel_block is None:
+        intel_block = getattr(signal, "_intel_block", None)
+    if intel_block is not None:
+        if bulletin:
+            lines.append("")
+            lines.append(bulletin)
         lines.append("")
-        conf = f", conf {signal.ai_confidence:.0f}" if signal.ai_confidence is not None else ""
-        lines.append(f"AI read: {signal.ai_decision} (score {signal.ai_score:.0f}{conf})")
-        if signal.ai_reasoning:
-            lines.append(f"AI reasoning: {signal.ai_reasoning}")
-    elif signal.ai_status == "AI_UNAVAILABLE":
-        lines.append("")
-        lines.append("AI analysis unavailable — deterministic signal only.")
-    elif signal.ai_status == "DISABLED":
-        lines.append("")
-        lines.append("AI analysis disabled — deterministic signal only.")
+        lines.extend(str(intel_block).splitlines())
+    else:
+        if signal.ai_status == "ANALYZED" and signal.ai_decision:
+            lines.append("")
+            # Task 5 shim writes ANALYZED + verdict with ai_score=None (D-e);
+            # the score/confidence suffix is rendered only when present.
+            conf = f", conf {signal.ai_confidence:.0f}" if signal.ai_confidence is not None else ""
+            score_part = f" (score {signal.ai_score:.0f}{conf})" \
+                if signal.ai_score is not None else ""
+            lines.append(f"AI read: {signal.ai_decision}{score_part}")
+            if signal.ai_reasoning:
+                lines.append(f"AI reasoning: {signal.ai_reasoning}")
+        elif signal.ai_status == "AI_UNAVAILABLE":
+            lines.append("")
+            lines.append("AI analysis unavailable — deterministic signal only.")
+        elif signal.ai_status == "DISABLED":
+            lines.append("")
+            lines.append("AI analysis disabled — deterministic signal only.")
+        # Initial-alert state (Task 8 A): deterministic bulletin + pending.
+        # Set by the scanner only when intelligence is enabled; absent
+        # attributes render the exact legacy layout above.
+        if bulletin:
+            lines.append("")
+            lines.append(bulletin)
+        if getattr(signal, "_intel_pending", False):
+            lines.append("")
+            lines.append("AI analysis: Pending")
 
     lines.append("")
     lines.append(ALERT_ONLY_TAG)
@@ -302,13 +401,20 @@ class TelegramNotifier:
 
     def __init__(self, settings: Settings | None = None,
                  transport: Callable[..., SendResult] | None = None,
-                 channel_transport: Callable[..., SendResult] | None = None):
+                 channel_transport: Callable[..., SendResult] | None = None,
+                 edit_transport: Callable[..., EditResult] | None = None):
         cfg = settings or get_settings()
         self.settings = cfg
         self.transport = transport or (
             lambda text: _transport_telegram(cfg.telegram_bot_token,
                                              cfg.telegram_chat_id, text,
                                              cfg.telegram_timeout_seconds))
+        # An injected send transport means tests must never reach the
+        # network — including through edits — so an uninjected edit
+        # transport beside an injected send transport stays inert-disabled
+        # rather than silently calling the real API.
+        self._edit_transport = edit_transport
+        self._send_transport_injected = transport is not None
         # A channel id that names the primary chat would only double-post into
         # the same place, so it is not treated as a second destination.
         channel_id = (getattr(cfg, "telegram_channel_id", "") or "").strip()
@@ -344,6 +450,26 @@ class TelegramNotifier:
             return SendResult(ok=False, error="telegram_disabled")
         return self.transport(text + f"\n\n{ALERT_ONLY_TAG}")
 
+    def edit_message(self, chat_id, message_id: int, text: str) -> EditResult:
+        """Edit one previously sent message in place (Task 8, option B).
+
+        Worker-side only: the scanner never calls this. Returns a terminal
+        result for every outcome — callers decide the single 429 retry;
+        this method itself never retries and never sends a replacement.
+        """
+        if not self.enabled:
+            return EditResult(ok=False, error="telegram_disabled")
+        if self._edit_transport is None and self._send_transport_injected:
+            return EditResult(ok=False, error="edit_transport_not_configured")
+        transport = self._edit_transport or (
+            lambda cid, mid, body: _transport_telegram_edit(
+                self.settings.telegram_bot_token, cid, mid, body,
+                self.settings.telegram_timeout_seconds))
+        try:
+            return transport(chat_id, message_id, text)
+        except Exception as exc:  # an injected transport must not leak throws
+            return EditResult(ok=False, error=f"transport_error:{type(exc).__name__}")
+
     def _deliver(self, text: str) -> SendResult:
         """Post ``text`` to the primary chat, then mirror it to the channel.
 
@@ -351,6 +477,9 @@ class TelegramNotifier:
         they cannot disagree. The two sends are independent: a failing mirror is
         logged rather than returned, because the alert did reach the chat it was
         addressed to, and a failing chat does not suppress the channel.
+        Task 8: each destination's `message_id` is captured onto the returned
+        result (`message_id` primary, `mirror_message_id` channel) so the
+        intelligence worker can edit both originals in place.
         """
         result = self.transport(text)
         if self.channel_id:
@@ -358,4 +487,9 @@ class TelegramNotifier:
             if not mirror.ok:
                 log.warning("Telegram channel %s did not receive the alert: %s",
                             self.channel_id, mirror.error or mirror.http_status)
+            elif mirror.message_id is not None:
+                result = SendResult(
+                    ok=result.ok, http_status=result.http_status,
+                    error=result.error, message_id=result.message_id,
+                    mirror_message_id=mirror.message_id)
         return result

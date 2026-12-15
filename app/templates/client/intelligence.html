@@ -1,0 +1,168 @@
+{% extends "client/base.html" %}
+{% block title %}Market Intelligence{% endblock %}
+{% block content %}
+<div class="client-hero">
+  <div>
+    <h1>Market intelligence</h1>
+    <p>Advisory context around each signal — news, calendar events, volatility
+       and the analyst's read on the evidence. It explains the market; it never
+       changes a setup, an entry, or a risk decision.</p>
+  </div>
+</div>
+
+<div class="notice mb-3">
+  <span>Verdicts describe whether the available evidence is consistent with a
+  setup (<strong>supports</strong>), contradicts it (<strong>conflicts</strong>),
+  or is too thin or mixed to say (<strong>inconclusive</strong>). Missing data is
+  shown as missing — never as reassurance.</span>
+</div>
+
+<div class="alert alert-danger d-none" id="intel-error" role="alert">
+  <span id="intel-error-text">Intelligence data could not be loaded.</span>
+  <button type="button" class="btn btn-sm btn-outline-light ms-2" id="intel-retry">Retry</button>
+</div>
+
+<div class="card mb-3">
+  <div class="card-header">
+    <span>Signal analyses</span>
+    <span class="card-header-note" id="intel-analyses-note" role="status">Loading…</span>
+  </div>
+  <div class="card-body">
+    {% if assets is defined %}
+    <form class="filter-bar mb-3" id="intel-analysis-filters">
+      <div>
+        <label class="form-label d-block" for="ia-asset">Asset</label>
+        <select id="ia-asset" class="form-select form-select-sm">
+          <option value="">All assets</option>
+          {% for a in assets %}
+          <option value="{{ a.name }}">{{ a.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-model">Model</label>
+        <select id="ia-model" class="form-select form-select-sm">
+          <option value="">All models</option>
+          {% for model in ['MODEL_1', 'MODEL_2', 'MODEL_3'] %}
+          <option value="{{ model }}">{{ model | replace('_', ' ') }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label d-block" for="ia-verdict">Verdict</label>
+        <select id="ia-verdict" class="form-select form-select-sm">
+          <option value="">Any verdict</option>
+          <option value="SUPPORTS">Supports</option>
+          <option value="CONFLICTS">Conflicts</option>
+          <option value="INCONCLUSIVE">Inconclusive</option>
+          <option value="UNAVAILABLE">Unavailable</option>
+        </select>
+      </div>
+      <div class="ms-auto d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ia-apply">Apply Filters</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ia-reset">Reset filters</button>
+      </div>
+    </form>
+    {% endif %}
+    <div class="table-scroll">
+      <table class="table table-hover mb-0" id="intel-analyses-table">
+        <thead><tr>
+          <th>Signal</th><th>Asset</th><th>Model</th><th>Verdict</th><th>Analysed (UTC)</th>
+        </tr></thead>
+        <tbody><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <div id="intel-detail" class="mt-3">
+      <p class="empty-state mb-0">Select a row to read its analysis and evidence.</p>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3">
+  <div class="col-12 col-xl-6">
+    <div class="card">
+      <div class="card-header"><span>News intelligence</span></div>
+      <div class="card-body">
+        {% if assets is defined %}
+        <form class="filter-bar mb-3" id="intel-news-filters">
+          <div>
+            <label class="form-label d-block" for="in-asset">Asset</label>
+            <select id="in-asset" class="form-select form-select-sm">
+              <option value="">All assets</option>
+              {% for a in assets %}
+              <option value="{{ a.name }}">{{ a.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="d-flex gap-2 align-items-end">
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="in-apply">Apply</button>
+          </div>
+        </form>
+        {% endif %}
+        <div id="intel-news-list"><p class="empty-state mb-0">Loading…</p></div>
+      </div>
+    </div>
+  </div>
+  <div class="col-12 col-xl-6">
+    <div class="card">
+      <div class="card-header"><span>Economic calendar</span></div>
+      <div class="card-body">
+        {% if assets is defined %}
+        <form class="filter-bar mb-3" id="intel-events-filters">
+          <div>
+            <label class="form-label d-block" for="ie-asset">Asset</label>
+            <select id="ie-asset" class="form-select form-select-sm">
+              <option value="">All assets</option>
+              {% for a in assets %}
+              <option value="{{ a.name }}">{{ a.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="d-flex gap-2 align-items-end">
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="ie-apply">Apply</button>
+          </div>
+        </form>
+        {% endif %}
+        <div id="intel-events-list"><p class="empty-state mb-0">Loading…</p></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card mt-3">
+  <div class="card-header">
+    <span>Volatility conditions</span>
+    <span class="card-header-note">Latest snapshot per asset</span>
+  </div>
+  <div class="card-body">
+    {% if assets is defined %}
+    <form class="filter-bar mb-3" id="intel-conditions-filters">
+      <div>
+        <label class="form-label d-block" for="ic-asset">Asset</label>
+        <select id="ic-asset" class="form-select form-select-sm">
+          <option value="">All assets</option>
+          {% for a in assets %}
+          <option value="{{ a.name }}">{{ a.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="d-flex gap-2 align-items-end">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="ic-apply">Apply</button>
+      </div>
+    </form>
+    {% endif %}
+    <div class="table-scroll">
+      <table class="table table-hover mb-0" id="intel-conditions-table">
+        <thead><tr>
+          <th>Asset</th><th>Volatility</th><th>Relative ATR (M5)</th><th>As of candle (UTC)</th><th>Freshness</th>
+        </tr></thead>
+        <tbody><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/intelligence.js') }}"></script>
+{% endblock %}

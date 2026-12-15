@@ -799,3 +799,169 @@ class PasswordReset(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
                                                  default=_utcnow)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 market intelligence (Task 2: news). Advisory evidence only — no
+# execution, risk, or signal code reads these tables. Created by the same
+# additive create_all in repository.ensure_schema; datetimes are naive UTC
+# and missing values stay NULL, never invented zeros (architecture §8).
+# ---------------------------------------------------------------------------
+class NewsItem(Base):
+    """One normalised news article collected by a news provider."""
+
+    __tablename__ = "news_items"
+    __table_args__ = (
+        UniqueConstraint("provider", "url_hash", name="uq_news_provider_url_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    provider_item_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    url_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    headline: Mapped[str] = mapped_column(String(512), nullable=False)
+    source: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                       index=True)
+    event_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    assets: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    currencies: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    fetched_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                     default=_utcnow, index=True)
+
+
+class ProviderRun(Base):
+    """One provider collection attempt: latency, outcome, coverage diagnostics.
+
+    Error text stored here is always secret-redacted by the caller
+    (market_intelligence.redaction) before it reaches this table.
+    """
+
+    __tablename__ = "provider_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="news")
+    started_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                     index=True)
+    finished_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    items_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    detail: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class EconomicEvent(Base):
+    """One normalised economic-calendar event (Phase 3 Task 3).
+
+    Advisory evidence only. Values are stored exactly as supplied by the
+    provider (text); a value not yet published is NULL — never "" or 0.
+    ``importance`` is the normalised label; ``provider_importance`` keeps the
+    provider's raw level verbatim so nothing is silently reinterpreted.
+    ``currency`` is nullable: an event whose provider supplies no currency is
+    stored explicitly unattributed rather than guessed.
+    """
+
+    __tablename__ = "economic_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "name", "currency", "scheduled_at_utc",
+                         name="uq_economic_events_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    provider_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True, index=True)
+    country: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scheduled_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                       index=True)
+    importance: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    provider_importance: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    previous_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    forecast_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actual_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revised_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    unit: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    fetched_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                     default=_utcnow)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                     default=_utcnow, index=True)
+
+
+class MarketConditionSnapshot(Base):
+    """One volatility snapshot for an asset (Phase 3 Task 4).
+
+    Advisory evidence only. ``atr`` maps timeframe -> ATR(14) or NULL per
+    timeframe; ``relative_atr_m5``/``volatility_label`` are NULL unless
+    ``status='ok'`` — missing evidence is never presented as a measurement.
+    """
+
+    __tablename__ = "market_condition_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    asset: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    computed_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                      default=_utcnow, index=True)
+    as_of_candle_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    atr: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    relative_atr_m5: Mapped[float | None] = mapped_column(Float, nullable=True)
+    range_expansion: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volatility_label: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    spread_points: Mapped[float | None] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="unavailable")
+    detail: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class IntelligenceAnalysis(Base):
+    """One signal-specific AI market-intelligence analysis (Phase 3 Task 5).
+
+    Advisory only — no trading code reads this table. ``verdict`` uses the
+    approved D4 vocabulary (SUPPORTS/CONFLICTS/INCONCLUSIVE/UNAVAILABLE);
+    summaries/facts carry no numeric score, and legacy ``signals.ai_score``
+    is never populated from here (D-e). One row per signal fingerprint.
+    """
+
+    __tablename__ = "intelligence_analyses"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    signal_id: Mapped[int | None] = mapped_column(
+        ForeignKey("signals.id"), nullable=True, index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False,
+                                             unique=True, index=True)
+    asset: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    scope: Mapped[str] = mapped_column(String(16), nullable=False, default="signal")
+    verdict: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued",
+                                        index=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    facts: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    interpretation: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    bullish_factors: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    bearish_factors: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    risks: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    unknowns: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    evidence_refs: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    context_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    market_data_as_of_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
+    provider_model: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    claimed_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    analyzed_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True,
+                                                            index=True)
+    telegram_message_ids: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    telegram_edit_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    telegram_edited_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                     default=_utcnow, index=True)

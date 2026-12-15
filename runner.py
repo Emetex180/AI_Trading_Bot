@@ -31,6 +31,7 @@ can reach any other gate in the executor.
 from __future__ import annotations
 
 import os
+import queue
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -393,6 +394,19 @@ class JobManager:
         self._probe_thread: threading.Thread | None = None
         self._broker_thread: threading.Thread | None = None
         self._account_thread: threading.Thread | None = None
+        # Phase 3 news worker: started only alongside a live session this
+        # process owns, and only when INTELLIGENCE_ENABLED is on (default off).
+        self._intelligence_thread: threading.Thread | None = None
+        self._calendar_thread: threading.Thread | None = None
+        self._analysis_thread: threading.Thread | None = None
+        self._retention_thread: threading.Thread | None = None
+        self._intelligence_stop = threading.Event()
+        # Task 5: bounded hand-off queue scanner -> analysis worker. Created
+        # here (never in the scanner) so `put_nowait` overflow can bump an
+        # in-memory counter instead of blocking or touching the DB (§4.2B).
+        from market_intelligence.worker import DropCounter
+        self._analysis_queue: queue.Queue = queue.Queue(maxsize=64)
+        self._analysis_drops = DropCounter()
         self._pending_backtest: dict[str, Any] | None = None
 
         self._live = LiveState()
@@ -468,6 +482,36 @@ class JobManager:
     #: ordinary scheduler jitter. Generous rather than tight: reporting a live
     #: engine as dead is the failure that would actually mislead an operator.
     LEASE_SLACK_SECONDS = 20.0
+
+    def _publish_volatility_snapshots(self, repo, scanners) -> None:
+        """Phase 3 Task 4: persist one volatility snapshot per Model 1 scanner.
+
+        Reads only the scanners' in-memory closed-candle streams (this
+        process already owns MT5); computes and stores advisory conditions.
+        Per-asset failures are isolated so one bad stream cannot stop the
+        rest, and nothing here feeds signal, risk, or execution decisions.
+        """
+        from market_intelligence.volatility import (
+            VolatilityService, snapshot_from_stream)
+
+        service = VolatilityService(repo)
+        for name, scanner in scanners.items():
+            stream = getattr(getattr(scanner, "engine", None), "stream", None)
+            if stream is None:
+                continue
+            try:
+                cond = service.snapshot_and_store(name, snapshot_from_stream(stream))
+                # Task 8: feed the scanner-visible bulletin cache (in-memory
+                # only; the scanner itself never queries for the bulletin).
+                try:
+                    from market_intelligence.bulletin import bulletin_cache
+                    bulletin_cache.update_volatility(
+                        name, cond.volatility_label, cond.relative_atr_m5,
+                        cond.computed_at_utc)
+                except Exception:
+                    pass
+            except Exception:
+                continue
 
     def _publish_engine_state(self, repo, *, lease_seconds: float) -> None:
         """Mirror the in-memory live state into the persisted singleton row.
@@ -684,8 +728,103 @@ class JobManager:
             self._live_thread = thread
 
         thread.start()
+        self._start_intelligence_worker()
         return {"ok": True, "message": "Live session starting.",
                 "live": self.live_state()}
+
+    def _start_intelligence_worker(self) -> None:
+        """Start the Phase 3 news poller with the live session (default off).
+
+        Only reached on the successful `start_live` path — i.e. only in the
+        process that holds the engine lease — so exactly one intelligence
+        worker exists per deployment (architecture §3). The worker builds its
+        own repository inside its thread and never touches MT5.
+        """
+        if not getattr(self.settings, "intelligence_enabled", False):
+            return
+        if self._intelligence_thread is not None and self._intelligence_thread.is_alive():
+            return
+        from market_intelligence.worker import (
+            AnalysisWorker, CalendarPollWorker, NewsPollWorker,
+            RetentionWorker, build_analysis_service, build_calendar_service,
+            build_news_service, build_retention_service,
+            build_telegram_edit_service)
+
+        settings = self.settings
+        self._intelligence_stop.clear()
+
+        def _service():
+            return build_news_service(settings, Repository(settings=settings))
+
+        def _calendar_service():
+            return build_calendar_service(settings, Repository(settings=settings))
+
+        def _analysis_service():
+            return build_analysis_service(settings, Repository(settings=settings))
+
+        def _telegram_edit_service(repo):
+            return build_telegram_edit_service(settings, repo)
+
+        def _retention_service():
+            return build_retention_service(settings, Repository(settings=settings))
+
+        def _assets():
+            from trading.asset_manager import AssetManager
+            return [a.name for a in AssetManager(settings=settings).enabled_assets()]
+
+        worker = NewsPollWorker(
+            _service, _assets, poll_seconds=settings.news_poll_seconds,
+            stop_event=self._intelligence_stop)
+        self._intelligence_thread = worker.start()
+        calendar_worker = CalendarPollWorker(
+            _calendar_service, _assets,
+            poll_seconds=settings.calendar_poll_seconds,
+            stop_event=self._intelligence_stop)
+        self._calendar_thread = calendar_worker.start()
+        from market_intelligence.journal import journal_path
+        analysis_worker = AnalysisWorker(
+            _analysis_service, self._analysis_queue,
+            stop_event=self._intelligence_stop,
+            drop_counter=self._analysis_drops,
+            edit_service_factory=_telegram_edit_service,
+            journal_file=journal_path(settings))
+        self._analysis_thread = analysis_worker.start()
+        # Retention runs on the same single lease-owned thread set — never
+        # in the web process — so cleanup cannot compete across processes.
+        # The alive-check keeps a re-start from ever running two cleaners.
+        if self._retention_thread is None or not self._retention_thread.is_alive():
+            retention_worker = RetentionWorker(
+                _retention_service,
+                poll_seconds=getattr(settings, "intelligence_retention_poll_seconds",
+                                     86400),
+                stop_event=self._intelligence_stop)
+            self._retention_thread = retention_worker.start()
+
+    def _enqueue_intelligence(self, payload: dict) -> bool:
+        """Non-blocking hand-off used as each scanner's `analysis_enqueue`.
+
+        Bounded queue, `put_nowait` only: on overflow the drop is counted
+        in memory (the worker persists the delta asynchronously) and False
+        is returned. This runs on the scanner thread and must never block,
+        raise, or write to the database (architecture §4.2B).
+        """
+        try:
+            self._analysis_queue.put_nowait(payload)
+            return True
+        except queue.Full:
+            self._analysis_drops.increment()
+            return False
+        except Exception:
+            return False
+
+    def _stop_intelligence_worker(self, timeout: float = 5.0) -> None:
+        self._intelligence_stop.set()
+        for attr in ("_intelligence_thread", "_calendar_thread", "_analysis_thread",
+                     "_retention_thread"):
+            thread = getattr(self, attr)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout)
+            setattr(self, attr, None)
 
     def stop_live(self, timeout: float = STOP_TIMEOUT_SECONDS) -> dict[str, Any]:
         """Signal the live thread to stop and wait for it to unwind."""
@@ -706,6 +845,7 @@ class JobManager:
                     "message": "Live session did not stop in time.",
                     "live": self.live_state()}
 
+        self._stop_intelligence_worker()
         self._start_pending_backtest()
         return {"ok": True, "message": "Live session stopped.",
                 "live": self.live_state()}
@@ -1050,6 +1190,8 @@ class JobManager:
                                                   drop_forming=True)
                     sc = self._scanner_factory(resolved, self.settings, repo, equity)
                     self._attach_console(sc, client)
+                    if getattr(self.settings, "intelligence_enabled", False):
+                        sc.analysis_enqueue = self._enqueue_intelligence
                     sc.warm(warm)
                     scanners[resolved.name] = sc
                     self._log(repo, "INFO", "scanner",
@@ -1065,6 +1207,8 @@ class JobManager:
                             m2 = self._model2_scanner_factory(resolved, self.settings,
                                                               repo, equity)
                             self._attach_console(m2, client)
+                            if getattr(self.settings, "intelligence_enabled", False):
+                                m2.analysis_enqueue = self._enqueue_intelligence
                             m2.warm(warm)
                         except Exception as exc:
                             # A Model 2 failure must never take another model down.
@@ -1090,6 +1234,8 @@ class JobManager:
                             m3 = self._model3_scanner_factory(resolved, self.settings,
                                                               repo, equity)
                             self._attach_console(m3, client)
+                            if getattr(self.settings, "intelligence_enabled", False):
+                                m3.analysis_enqueue = self._enqueue_intelligence
                             m3.warm(warm)
                         except Exception as exc:
                             self._log(repo, "ERROR", "scanner",
@@ -1137,6 +1283,7 @@ class JobManager:
 
                     reconciler = BrokerReconciler(client, repo)
                 reconciliation_due, reconciliation_error = 0.0, ""
+                volatility_due, volatility_error = 0.0, ""
                 while not self._stop_event.is_set():
                     if reconciler is not None and monotonic() >= reconciliation_due:
                         # Same MT5 owner, including outside strategy windows.
@@ -1149,6 +1296,19 @@ class JobManager:
                             self._emit(f"[reconciliation] {issue}")
                         reconciliation_error = issue
                         reconciliation_due = monotonic() + POLL_SECONDS
+                    if (getattr(self.settings, "intelligence_enabled", False)
+                            and monotonic() >= volatility_due):
+                        # Phase 3 Task 4: advisory volatility snapshots from the
+                        # scanners' own closed-candle streams (same MT5 owner).
+                        # Throttled to 60s; a failure is reported once, never
+                        # allowed to disturb the live loop. Default off.
+                        try:
+                            self._publish_volatility_snapshots(repo, scanners)
+                            volatility_error = ""
+                        except Exception as exc:
+                            volatility_error = f"volatility snapshot failed ({type(exc).__name__})"
+                            self._emit(f"[intelligence] {volatility_error}")
+                        volatility_due = monotonic() + 60.0
                     # ---- session-hours gate -------------------------------- #
                     now_ny = tu.now_ny()
                     for model2_scanner in model2_scanners.values():
@@ -1825,6 +1985,7 @@ class JobManager:
         """Stop any running job (tests / interpreter exit)."""
         if self.is_live_running():
             self.stop_live(timeout=timeout)
+        self._stop_intelligence_worker(timeout=timeout)
         for thread in (self._bt_thread, self._probe_thread, self._broker_thread,
                        self._account_thread):
             if thread is not None and thread.is_alive():

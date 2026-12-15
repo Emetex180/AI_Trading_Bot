@@ -48,11 +48,14 @@ FEATURE_MARKET = "market"
 FEATURE_SETUPS = "setups"
 FEATURE_HISTORY = "history"
 FEATURE_ANALYSIS = "analysis"
+#: Phase 3 market-intelligence surfaces (architecture §9, decision D2):
+#: Premium and VIP only — Basic's monitoring-only set does not include it.
+FEATURE_INTELLIGENCE = "intelligence"
 
 #: Every gated capability, in the order the pricing page presents them.
 FEATURES: tuple[str, ...] = (
     FEATURE_DASHBOARD, FEATURE_MARKET, FEATURE_SETUPS, FEATURE_HISTORY,
-    FEATURE_ANALYSIS,
+    FEATURE_ANALYSIS, FEATURE_INTELLIGENCE,
 )
 
 #: Human label per feature, for the upgrade page and the pricing matrix.
@@ -62,6 +65,7 @@ FEATURE_LABELS: dict[str, str] = {
     FEATURE_SETUPS: "Validated setup feed",
     FEATURE_HISTORY: "Signal history",
     FEATURE_ANALYSIS: "Analysis workspace",
+    FEATURE_INTELLIGENCE: "Market intelligence",
 }
 
 #: Which capabilities each tier unlocks.
@@ -73,9 +77,10 @@ FEATURE_LABELS: dict[str, str] = {
 PLAN_FEATURES: dict[str, frozenset[str]] = {
     "basic": frozenset({FEATURE_DASHBOARD, FEATURE_MARKET}),
     "premium": frozenset({FEATURE_DASHBOARD, FEATURE_MARKET, FEATURE_SETUPS,
-                          FEATURE_HISTORY}),
+                          FEATURE_HISTORY, FEATURE_INTELLIGENCE}),
     "vip": frozenset({FEATURE_DASHBOARD, FEATURE_MARKET, FEATURE_SETUPS,
-                      FEATURE_HISTORY, FEATURE_ANALYSIS}),
+                      FEATURE_HISTORY, FEATURE_ANALYSIS,
+                      FEATURE_INTELLIGENCE}),
 }
 
 #: The cheapest tier that unlocks each feature, for the upgrade prompt.

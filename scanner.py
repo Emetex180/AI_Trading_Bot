@@ -5,11 +5,16 @@ signal through the full read-only pipeline, in order:
 
 1. In-process dedupe (:class:`RecentSignals`) and DB fingerprint dedupe.
 2. Persist the signal.
-3. AI **advisory** overlay (analyzer is allowed to read; it can never change
-   entry/SL/TP/direction — see ``ai/analyzer.py``).
-4. Telegram ALERT-ONLY broadcast (no-op when disabled).
+3. Telegram ALERT-ONLY broadcast (no-op when disabled).
+4. Non-blocking intelligence-analysis enqueue (Task 5): a bounded queue
+   hand-off only — the scanner never waits for, or runs, the analysis.
 5. Safe execution attempt via :class:`trading.executor.Executor` — a no-op that
    records ``SKIPPED`` whenever AUTO_TRADING is off.
+
+The legacy inline AI overlay that used to sit between persist and Telegram
+ran synchronously on this path; it is retired here (Phase 3 Task 5). The
+``analyzer`` constructor parameter is still accepted for injection
+compatibility but is no longer invoked by the scanner.
 
 Warm-up is a replay of historical *closed* M1 candles through the engine with
 any signals they would have emitted **discarded** — this advances the engine's
@@ -56,7 +61,8 @@ class AssetScanner:
                  dedupe: RecentSignals | None = None,
                  symbol: str | None = None,
                  on_event: Callable[[str], None] | None = None,
-                 equity_provider: Callable[[], float] | None = None):
+                 equity_provider: Callable[[], float] | None = None,
+                 analysis_enqueue: Callable[[dict], bool] | None = None):
         cfg = settings or get_settings()
         self.asset = asset
         self.settings = cfg
@@ -70,6 +76,10 @@ class AssetScanner:
         self.engine = engine or ICTStrategy(asset, settings=cfg,
                                             log=self._strategy_log)
         self.analyzer = analyzer or AiAnalyzer(settings=cfg)
+        #: Task 5 async-analysis hand-off (runner-owned bounded queue).
+        #: ``None`` in every non-intelligence context: no queue, no analysis,
+        #: and the pipeline behaves exactly as it did before Phase 3.
+        self.analysis_enqueue = analysis_enqueue
         self.notifier = notifier or TelegramNotifier(settings=cfg)
         self.executor = executor or Executor(settings=cfg, spec=getattr(asset, "spec", None),
                                              asset=asset)
@@ -144,14 +154,66 @@ class AssetScanner:
         phase = "before_execution"
         trace_args = {"trace": trace} if trace is not None else {}
         try:
-            # AI advisory overlay: read-only, never touches risk geometry.
-            analysis = self.analyzer.analyze(signal)
-            apply_ai(signal, analysis)
-            if row is not None:
-                self.repo.update_signal_ai(row.id, signal)
+            # ALERT ONLY broadcast. No legacy ai_* fields are populated here:
+            # the Task 5 analysis runs later, on the intelligence worker.
+            # Task 8 (A+B): when intelligence is enabled the alert carries the
+            # deterministic bulletin + pending line (in-memory cache only —
+            # no DB query on this path); the worker edits this same message
+            # when the analysis completes. Disabled intelligence renders the
+            # exact legacy layout.
+            intel_on = bool(getattr(self.settings, "intelligence_enabled", False))
+            bulletin = None
+            if intel_on:
+                try:
+                    from market_intelligence.bulletin import bulletin_cache
+                    bulletin = bulletin_cache.bulletin_for(
+                        getattr(signal, "asset", "") or "")
+                except Exception:
+                    bulletin = None
+                signal._intel_bulletin = bulletin
+                signal._intel_pending = True
+            send_result = self.notifier.send_signal(signal)
 
-            # ALERT ONLY broadcast.
-            self.notifier.send_signal(signal)
+            # Telegram message-id durability (Task 8): capture ids, append
+            # the journal line, then enqueue — all BEFORE the executor, all
+            # non-blocking and exception-isolated (architecture §4.2). The
+            # journal is the backstop if this process dies before the
+            # worker claims the job; the payload carries the same refs.
+            telegram_refs = {}
+            if intel_on:
+                try:
+                    message_id = getattr(send_result, "message_id", None)
+                    mirror_id = getattr(send_result, "mirror_message_id", None)
+                    if message_id is not None:
+                        telegram_refs["chat"] = int(message_id)
+                    if mirror_id is not None:
+                        telegram_refs["channel"] = int(mirror_id)
+                except Exception:
+                    telegram_refs = {}
+                if telegram_refs:
+                    try:
+                        from market_intelligence.journal import (
+                            append_record, journal_path, make_record)
+                        fingerprint = getattr(row, "fingerprint", None) \
+                            or signal.fingerprint()
+                        appended = append_record(journal_path(self.settings),
+                                                 make_record(
+                                                     fingerprint,
+                                                     getattr(row, "id", None),
+                                                     telegram_refs))
+                        if not appended:
+                            self._emit("[scan] intelligence journal append failed "
+                                       "(payload path still active)")
+                    except Exception:
+                        pass  # payload path remains; never block execution
+
+            # Async intelligence enqueue: bounded, non-blocking, and placed
+            # BEFORE the executor so an executor failure can never lose the
+            # job (architecture §4.2). Any failure here is swallowed — the
+            # deterministic/execution path must never wait on intelligence.
+            self._enqueue_analysis(row, signal, telegram_refs=telegram_refs,
+                                   bulletin=bulletin)
+
             equity = self.equity_provider() if self.equity_provider is not None else None
             phase = "executor"
             result = self.executor.execute(signal, symbol=self.symbol, equity=equity, **trace_args)
@@ -171,6 +233,39 @@ class AssetScanner:
         self.dedupe.mark(signal)
         self.processed += 1
         return True
+
+    def _enqueue_analysis(self, row, signal, *, telegram_refs=None,
+                          bulletin=None) -> None:
+        """Hand one persisted signal to the intelligence worker. Never blocks,
+        never raises, never touches the DB (architecture §4.2): the payload is
+        plain in-memory data, including a candle snapshot copied out of the
+        scanner-owned stream for later volatility evidence. The worker owns
+        every subsequent database write."""
+        if self.analysis_enqueue is None:
+            return
+        try:
+            candles = {}
+            try:
+                from market_intelligence.volatility import snapshot_from_stream
+                candles = snapshot_from_stream(self.engine.stream)
+            except Exception:
+                candles = {}
+            fingerprint = getattr(row, "fingerprint", None) or signal.fingerprint()
+            self.analysis_enqueue({
+                "signal_id": getattr(row, "id", None),
+                "fingerprint": fingerprint,
+                "asset": getattr(signal, "asset", "") or getattr(row, "asset", ""),
+                "model": getattr(signal, "model", "") or getattr(row, "model", ""),
+                "direction": getattr(signal, "direction", ""),
+                "entry_time_utc": getattr(signal, "entry_time_utc", None),
+                "candles": candles,
+                # Task 8: refs + the exact bulletin text used in the sent
+                # alert, so the worker's edit preserves both destinations.
+                "telegram_message_ids": dict(telegram_refs or {}),
+                "bulletin": bulletin,
+            })
+        except Exception:
+            pass  # intelligence is advisory; the trade path proceeds regardless
 
     # ------------------------------------------------------------------ #
     # Strategy visibility (read-only)

@@ -96,6 +96,10 @@
            href="{{ url_for('client.analysis') }}">
           <span class="sidebar-glyph">A</span> Market Analysis
         </a>
+        <a class="sidebar-link {{ 'active' if nav == 'intelligence' }}"
+           href="{{ url_for('client.intelligence') }}">
+          <span class="sidebar-glyph">I</span> Intelligence
+        </a>
         {# Account-level rather than analysis, and reachable on every plan: a
            customer with no active subscription needs somewhere to go to buy one,
            and a locked-out client needs to be able to see why. #}

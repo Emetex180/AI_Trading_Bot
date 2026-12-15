@@ -182,4 +182,79 @@
     {% endif %}
   </div>
 </div>
+
+{# Phase 3 market-intelligence block (Task 7). Rendered only when the
+   account's plan carries the intelligence feature (the view enforces this
+   server-side and passes no data otherwise) and a signal analysis exists.
+   Verdicts describe the evidence around the setup; they never gate or
+   alter the deterministic signal shown above. #}
+{% if intel_entitled %}
+<div class="card mt-3">
+  <div class="card-header">
+    <span>Market intelligence</span>
+    {% if intel %}<span class="badge tone-secondary">{{ intel.verdict or intel.status }}</span>{% endif %}
+  </div>
+  <div class="card-body">
+    {% if intel %}
+      {% if intel.summary %}<p>{{ intel.summary }}</p>{% endif %}
+      <p class="setup-meta">
+        Analysed {{ (intel.analyzed_at_utc | replace('T', ' ') | replace('Z', '')) or '—' }} UTC
+        · Context as of {{ (intel.context_as_of_utc | replace('T', ' ') | replace('Z', '')) or '—' }} UTC
+        · Market data as of {{ (intel.market_data_as_of_utc | replace('T', ' ') | replace('Z', '')) or '—' }} UTC
+      </p>
+      {% if intel.facts %}
+      <div class="section-label mt-2">Facts</div>
+      <ul class="conditions">
+        {% for f in intel.facts %}
+        <li><span>{{ f.text }}</span>
+          <span class="setup-meta">[{{ f.stance }} · {{ f.evidence }}]</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if intel.interpretation %}
+      <div class="section-label mt-2">Interpretation</div>
+      <ul class="conditions">
+        {% for f in intel.interpretation %}
+        <li><span>{{ f.text }}</span>
+          <span class="setup-meta">[{{ f.stance }} · {{ f.evidence }}]</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if intel.bullish_factors %}
+      <div class="setup-meta text-pos mt-2">Supporting: {{ intel.bullish_factors | join(' · ') }}</div>
+      {% endif %}
+      {% if intel.bearish_factors %}
+      <div class="setup-meta text-neg">Conflicting: {{ intel.bearish_factors | join(' · ') }}</div>
+      {% endif %}
+      {% if intel.risks %}
+      <div class="setup-meta text-neg">Risks: {{ intel.risks | join(' · ') }}</div>
+      {% endif %}
+      {% if intel.unknowns %}
+      <div class="section-label mt-2">Unknowns</div>
+      <ul class="conditions">
+        {% for u in intel.unknowns %}<li><span>{{ u }}</span></li>{% endfor %}
+      </ul>
+      {% endif %}
+      {% if intel.evidence_refs %}
+      <div class="section-label mt-2">Evidence</div>
+      <ul class="conditions">
+        {% for ref in intel.evidence_refs %}
+        <li>
+          {% if ref.url and (ref.url.startswith('https://') or ref.url.startswith('http://')) %}<a href="{{ ref.url }}" target="_blank" rel="noopener noreferrer">{{ ref.label or ref.id }}</a>
+          {% else %}<span>{{ ref.label or ref.id }}</span>{% endif %}
+          <span class="setup-meta">({{ ref.kind }} · {{ (ref.at_utc | replace('T', ' ') | replace('Z', '')) or '—' }} UTC)</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    {% else %}
+      <p class="empty-state mb-0">
+        No market-intelligence analysis is recorded for this setup yet. When
+        the intelligence worker has analysed it, the verdict, evidence and
+        unknowns will appear here.
+      </p>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
 {% endblock %}

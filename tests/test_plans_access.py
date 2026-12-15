@@ -21,8 +21,8 @@ from datetime import timedelta
 import pytest
 
 from app.access import (FEATURE_ANALYSIS, FEATURE_DASHBOARD, FEATURE_HISTORY,
-                        FEATURE_MARKET, FEATURE_SETUPS, PLAN_FEATURES,
-                        entitlement_for, has_feature)
+                        FEATURE_INTELLIGENCE, FEATURE_MARKET, FEATURE_SETUPS,
+                        PLAN_FEATURES, entitlement_for, has_feature)
 from app.plans import PLANS, PLAN_KEYS, get_plan, spec_rows
 from app.web import create_app
 from config import get_settings
@@ -141,9 +141,9 @@ def test_the_plan_mapping_covers_every_catalogue_key():
 @pytest.mark.parametrize("plan_key,expected", [
     ("basic", {FEATURE_DASHBOARD, FEATURE_MARKET}),
     ("premium", {FEATURE_DASHBOARD, FEATURE_MARKET, FEATURE_SETUPS,
-                 FEATURE_HISTORY}),
+                 FEATURE_HISTORY, FEATURE_INTELLIGENCE}),
     ("vip", {FEATURE_DASHBOARD, FEATURE_MARKET, FEATURE_SETUPS, FEATURE_HISTORY,
-             FEATURE_ANALYSIS}),
+             FEATURE_ANALYSIS, FEATURE_INTELLIGENCE}),
 ])
 def test_a_bought_subscription_unlocks_exactly_its_tier(plan_key, expected):
     repo = _repo()

@@ -48,8 +48,8 @@ from trading.strategy import (CISD_CONFIRMED, FVG_FOUND, INVALIDATED,
                               TRADE_CONFIRMED, WAITING_FOR_FVG_RETRACE)
 
 from .access import (FEATURE_ANALYSIS, FEATURE_DASHBOARD, FEATURE_HISTORY,
-                     FEATURE_MARKET, FEATURE_SETUPS, has_feature,
-                     require_feature)
+                     FEATURE_INTELLIGENCE, FEATURE_MARKET, FEATURE_SETUPS,
+                     has_feature, require_feature)
 from .api import asset_choices
 from .auth import current_user, login_required
 from .display import (digits_for, ny_clock, ny_open_str, ny_stamp, ny_str,
@@ -807,6 +807,21 @@ def setup_detail(signal_id: int):
 
         abort(404)
     cfg, jobs = _cfg(), _jobs()
+    # Phase 3 intelligence block (Task 7): rendered only for accounts whose
+    # plan carries FEATURE_INTELLIGENCE (Premium/VIP, or an admin). The
+    # serializer is the client shape from the Task 6 API — no provider
+    # diagnostics ever reach this page; an unentitled account (possible
+    # only if the tier mapping changes) sees no block at all, not a stub.
+    intel = None
+    intel_entitled = has_feature(current_user(), FEATURE_INTELLIGENCE)
+    if intel_entitled:
+        from .intelligence_api import _analysis_json
+
+        analysis = g.repo.get_analysis_by_signal_id(signal_id)
+        if analysis is not None:
+            user = current_user()
+            intel = _analysis_json(
+                analysis, admin=bool(user is not None and user.is_admin))
     return render_template(
         "client/setup_detail.html",
         nav="setups",
@@ -814,6 +829,8 @@ def setup_detail(signal_id: int):
         s=setup_card(row, detail=True),
         raw=row,
         sequence=[state_info(k) for k in STATE_SEQUENCE],
+        intel=intel,
+        intel_entitled=intel_entitled,
     )
 
 
@@ -865,6 +882,27 @@ def analysis():
             "start_hhmm": w.start_hhmm, "end_hhmm": w.end_hhmm,
             "trade": w.trade,
         } for w in sess.CORE_SESSIONS],
+    )
+
+
+@client_bp.get("/dashboard/intelligence")
+@login_required
+@require_feature(FEATURE_INTELLIGENCE)
+def intelligence():
+    """Phase 3 market intelligence (Task 7): advisory news, calendar,
+    volatility and per-signal analyses for entitled plans.
+
+    Like the console shell, this renders no intelligence figures itself:
+    the browser loads them from the read-only ``/api/intelligence/*``
+    endpoints, which re-check this same feature server-side on every
+    request. Only the asset vocabulary comes from here.
+    """
+    cfg, jobs = _cfg(), _jobs()
+    return render_template(
+        "client/intelligence.html",
+        nav="intelligence",
+        status=platform_status(cfg, jobs, g.repo),
+        assets=_enabled_assets(cfg, g.repo),
     )
 
 

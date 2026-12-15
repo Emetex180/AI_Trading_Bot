@@ -238,6 +238,38 @@ class Settings:
     llm_api_key: str
     llm_model: str
 
+    # --- Market intelligence (Phase 3) ---------------------------------------
+    # Advisory only: never read by signal generation, risk, or execution.
+    # Master switch and provider default OFF — the licensed-provider gate
+    # (docs/PHASE_3_TASK1_ARCHITECTURE.md §18) must pass before any real
+    # provider/key is configured here.
+    intelligence_enabled: bool
+    news_provider: str
+    news_api_key: str
+    news_poll_seconds: int
+    news_timeout_seconds: float
+    calendar_provider: str
+    calendar_api_key: str
+    calendar_poll_seconds: int
+    calendar_timeout_seconds: float
+    # Retention (Task 6, architecture §8): days a row may age before the
+    # retention worker may delete it. 0 means indefinite retention.
+    # Analyses are indefinite by design (audit records); provider_runs has
+    # no architecture-specified period, so it too defaults to indefinite
+    # until an operator sets one.
+    intelligence_news_retention_days: int
+    intelligence_events_retention_days: int
+    intelligence_snapshots_retention_days: int
+    intelligence_analyses_retention_days: int
+    intelligence_provider_runs_retention_days: int
+    intelligence_retention_poll_seconds: int
+    intelligence_retention_batch_size: int
+    # Task 8 (architecture §15): edit the original Telegram alert in place
+    # when its signal analysis reaches a terminal state. Default OFF until
+    # the G4 live-edit spike is verified with the operator (Task 9 review);
+    # the edit is worker-side only and can never delay or alter execution.
+    intelligence_telegram_edit: bool
+
     # --- Flask ---------------------------------------------------------------
     flask_host: str
     flask_port: int
@@ -567,6 +599,30 @@ def _build_settings() -> Settings:
         llm_api_url=_env_str("LLM_API_URL", "https://api.openai.com/v1/chat/completions"),
         llm_api_key=_env_str("LLM_API_KEY"),
         llm_model=_env_str("LLM_MODEL", "gpt-4o-mini"),
+        intelligence_enabled=_env_bool("INTELLIGENCE_ENABLED"),
+        news_provider=_env_str("NEWS_PROVIDER", "none").lower(),
+        news_api_key=_env_str("NEWS_API_KEY"),
+        news_poll_seconds=_env_int("NEWS_POLL_SECONDS", 600),
+        news_timeout_seconds=_env_float("NEWS_TIMEOUT_SECONDS", 10.0),
+        calendar_provider=_env_str("CALENDAR_PROVIDER", "none").lower(),
+        calendar_api_key=_env_str("CALENDAR_API_KEY"),
+        calendar_poll_seconds=_env_int("CALENDAR_POLL_SECONDS", 600),
+        calendar_timeout_seconds=_env_float("CALENDAR_TIMEOUT_SECONDS", 10.0),
+        intelligence_news_retention_days=_env_int(
+            "INTELLIGENCE_NEWS_RETENTION_DAYS", 90),
+        intelligence_events_retention_days=_env_int(
+            "INTELLIGENCE_EVENTS_RETENTION_DAYS", 365),
+        intelligence_snapshots_retention_days=_env_int(
+            "INTELLIGENCE_SNAPSHOTS_RETENTION_DAYS", 90),
+        intelligence_analyses_retention_days=_env_int(
+            "INTELLIGENCE_ANALYSES_RETENTION_DAYS", 0),
+        intelligence_provider_runs_retention_days=_env_int(
+            "INTELLIGENCE_PROVIDER_RUNS_RETENTION_DAYS", 0),
+        intelligence_retention_poll_seconds=_env_int(
+            "INTELLIGENCE_RETENTION_POLL_SECONDS", 86400),
+        intelligence_retention_batch_size=_env_int(
+            "INTELLIGENCE_RETENTION_BATCH_SIZE", 500),
+        intelligence_telegram_edit=_env_bool("INTELLIGENCE_TELEGRAM_EDIT"),
         flask_host=_env_str("FLASK_HOST", "127.0.0.1"),
         flask_port=_env_int("FLASK_PORT", 5000),
         flask_debug=_env_bool("FLASK_DEBUG"),

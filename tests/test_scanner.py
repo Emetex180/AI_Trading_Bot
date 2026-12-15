@@ -10,7 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import scanner as scanner_mod
-from ai.analyzer import AiAnalyzer, AI_DISABLED, AI_ANALYZED
+from ai.analyzer import AiAnalyzer
 from config import get_settings
 from database.models import Base
 from database.repository import Repository
@@ -84,8 +84,11 @@ def test_warmup_ignores_stale_signals_and_live_step_alerts_once():
     row = repo.recent_signals()[0]
     assert row.status == "APPROVED"
     assert row.risk_approved is True
-    assert row.ai_status == AI_ANALYZED
-    assert row.ai_decision == "BUY"
+    # Task 5: no synchronous AI overlay on the scanner path any more — the
+    # legacy ai_* columns stay untouched here; analysis is async (worker).
+    assert row.ai_status is None
+    assert row.ai_score is None
+    assert row.ai_decision is None
     assert row.direction == "buy" and row.asset == "TEST"
 
     # Execution recorded as SKIPPED because AUTO_TRADING is off.
@@ -112,7 +115,10 @@ def test_duplicate_feed_does_not_duplicate():
     assert repo.count_trades() == 1
 
 
-def test_ai_disabled_marks_signal_disabled():
+def test_no_inline_ai_overlay_when_ai_disabled():
+    """Task 5: the scanner never runs the legacy analyzer inline, whatever
+    the AI settings — with AI disabled the signal row carries no ai_* marks
+    at save time (the async worker owns any later shim)."""
     settings = _settings(auto_trading=False, ai_enabled=False)
     repo = _repo()
     scanner = _make_scanner(repo, settings)
@@ -120,7 +126,7 @@ def test_ai_disabled_marks_signal_disabled():
     scanner.warm(warm)
     scanner.step(feed)
     row = repo.recent_signals()[0]
-    assert row.ai_status == AI_DISABLED
+    assert row.ai_status is None
     assert row.ai_score is None
 
 

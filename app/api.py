@@ -961,6 +961,12 @@ def register_api(app) -> None:
         payload["risk"] = _risk_json(cfg, g.repo)
         return jsonify(payload)
 
+    # Phase 3 Task 6 intelligence read APIs (architecture §9): registered
+    # from here so there is exactly one route set; per-endpoint guards
+    # (admin diagnostics vs FEATURE_INTELLIGENCE market data) live inside.
+    from .intelligence_api import register_intelligence_api
+    register_intelligence_api(app)
+
 
 def ai_status(cfg: Settings) -> dict:
     """Read-only description of the analysis layer for the dashboard.

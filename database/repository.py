@@ -17,8 +17,8 @@ from time import monotonic_ns
 from typing import Iterator
 from uuid import uuid4
 
-from sqlalchemy import (and_, create_engine, delete, event, func, inspect, or_,
-                        select, text, true, update)
+from sqlalchemy import (and_, cast, create_engine, delete, event, func, inspect,
+                        or_, select, String, text, true, update)
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from config import Settings, get_settings
@@ -972,6 +972,475 @@ class Repository:
     def log_event(self, level: str, source: str, message: str) -> None:
         self.session.add(m.SystemEvent(level=level, source=source, message=message))
         self.session.commit()
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 news intelligence (Task 2). Advisory evidence only.
+    # ------------------------------------------------------------------ #
+    def upsert_news_item(self, fields: dict) -> tuple[m.NewsItem, bool]:
+        """Insert one news item, or return the existing row for its URL.
+
+        Deduplication key is (provider, url_hash): an existing row is returned
+        unchanged (first-seen wins — `fetched_at_utc` is the first sighting)
+        with ``created=False``. ``fields`` carries naive-UTC datetimes.
+        """
+        existing = self.session.execute(
+            select(m.NewsItem).where(
+                m.NewsItem.provider == fields["provider"],
+                m.NewsItem.url_hash == fields["url_hash"])).scalar_one_or_none()
+        if existing is not None:
+            return existing, False
+        row = m.NewsItem(**fields)
+        self.session.add(row)
+        self.session.commit()
+        return row, True
+
+    def news_content_hash_seen(self, content_hash: str, *, since_utc) -> bool:
+        """True when this headline content was already stored since ``since_utc``.
+
+        Catches syndicated duplicates (same headline, different URL/source)
+        inside the caller's window; the window is what keeps a legitimately
+        repeated headline on a later day from counting as a duplicate.
+        """
+        row = self.session.execute(
+            select(m.NewsItem.id).where(
+                m.NewsItem.content_hash == content_hash,
+                m.NewsItem.published_at_utc >= since_utc).limit(1)).first()
+        return row is not None
+
+    def recent_news(self, *, since_utc=None, limit: int = 50) -> list[m.NewsItem]:
+        """Newest-published news items at/after ``since_utc`` (all stored)."""
+        stmt = select(m.NewsItem).order_by(m.NewsItem.published_at_utc.desc())
+        if since_utc is not None:
+            stmt = stmt.where(m.NewsItem.published_at_utc >= since_utc)
+        return list(self.session.execute(stmt.limit(limit)).scalars().all())
+
+    def purge_news_before(self, cutoff_utc) -> int:
+        """Delete stored news published before ``cutoff_utc``; return the count."""
+        stmt = delete(m.NewsItem).where(m.NewsItem.published_at_utc < cutoff_utc)
+        result = self.session.execute(stmt)
+        self.session.commit()
+        return int(result.rowcount or 0)
+
+    def record_provider_run(self, **fields) -> m.ProviderRun:
+        """Persist one provider-attempt diagnostic row (already redacted)."""
+        row = m.ProviderRun(**fields)
+        self.session.add(row)
+        self.session.commit()
+        return row
+
+    def recent_provider_runs(self, *, provider: str | None = None,
+                             limit: int = 20) -> list[m.ProviderRun]:
+        stmt = select(m.ProviderRun).order_by(m.ProviderRun.id.desc())
+        if provider is not None:
+            stmt = stmt.where(m.ProviderRun.provider == provider)
+        return list(self.session.execute(stmt.limit(limit)).scalars().all())
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 economic calendar (Task 3). Advisory evidence only.
+    # ------------------------------------------------------------------ #
+    #: Fields a later revision may fill — a NULL never overwrites a stored
+    #: value, so a published Actual can never be erased by an empty re-fetch.
+    _EVENT_MERGE_FIELDS = ("provider_event_id", "country", "importance",
+                           "provider_importance", "previous_value",
+                           "forecast_value", "actual_value", "revised_value",
+                           "unit", "source_url")
+
+    def upsert_economic_event(self, fields: dict) -> tuple[m.EconomicEvent, bool]:
+        """Insert an event, or merge a revision into the existing row.
+
+        Identity is (provider, name, currency, scheduled_at_utc); rows with
+        NULL currency fall back to (provider, name, scheduled_at_utc) since
+        SQL UNIQUE treats NULLs as distinct. Merge rule: a non-NULL incoming
+        value replaces the stored one, NULL never erases — the latest valid
+        revision wins without losing previously published values.
+        ``updated_at_utc`` bumps only when a field actually changes.
+        """
+        stmt = select(m.EconomicEvent).where(
+            m.EconomicEvent.provider == fields["provider"],
+            m.EconomicEvent.name == fields["name"],
+            m.EconomicEvent.scheduled_at_utc == fields["scheduled_at_utc"])
+        if fields.get("currency") is not None:
+            stmt = stmt.where(m.EconomicEvent.currency == fields["currency"])
+        else:
+            stmt = stmt.where(m.EconomicEvent.currency.is_(None))
+        row = self.session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            row = m.EconomicEvent(**fields)
+            self.session.add(row)
+            self.session.commit()
+            return row, True
+        changed = False
+        for name in self._EVENT_MERGE_FIELDS:
+            value = fields.get(name)
+            if value is not None and getattr(row, name) != value:
+                setattr(row, name, value)
+                changed = True
+        if changed:
+            row.updated_at_utc = fields["fetched_at_utc"]
+            self.session.commit()
+        return row, False
+
+    def economic_events_in_window(self, *, start_utc, end_utc,
+                                  limit: int = 500) -> list[m.EconomicEvent]:
+        """Events scheduled in [start_utc, end_utc], earliest first."""
+        stmt = select(m.EconomicEvent).where(
+            m.EconomicEvent.scheduled_at_utc >= start_utc,
+            m.EconomicEvent.scheduled_at_utc <= end_utc).order_by(
+                m.EconomicEvent.scheduled_at_utc.asc())
+        return list(self.session.execute(stmt.limit(limit)).scalars().all())
+
+    def all_economic_events(self, limit: int = 500) -> list[m.EconomicEvent]:
+        stmt = select(m.EconomicEvent).order_by(
+            m.EconomicEvent.scheduled_at_utc.asc())
+        return list(self.session.execute(stmt.limit(limit)).scalars().all())
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 market conditions (Task 4). Advisory evidence only.
+    # ------------------------------------------------------------------ #
+    def save_market_condition_snapshot(self, fields: dict) -> m.MarketConditionSnapshot:
+        row = m.MarketConditionSnapshot(**fields)
+        self.session.add(row)
+        self.session.commit()
+        return row
+
+    def latest_market_condition(self, asset: str) -> m.MarketConditionSnapshot | None:
+        stmt = select(m.MarketConditionSnapshot).where(
+            m.MarketConditionSnapshot.asset == asset).order_by(
+                m.MarketConditionSnapshot.id.desc())
+        return self.session.execute(stmt.limit(1)).scalar_one_or_none()
+
+    def market_condition_snapshots(self, asset: str, *, limit: int = 50):
+        stmt = select(m.MarketConditionSnapshot).where(
+            m.MarketConditionSnapshot.asset == asset).order_by(
+                m.MarketConditionSnapshot.id.desc())
+        return list(self.session.execute(stmt.limit(limit)).scalars().all())
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 signal analyses (Task 5). Advisory only; one row per signal.
+    # ------------------------------------------------------------------ #
+    def get_or_create_analysis(self, fields: dict) -> tuple[m.IntelligenceAnalysis, bool]:
+        """Return the analysis row for a fingerprint, creating a queued row.
+
+        Idempotent by the UNIQUE fingerprint: an existing row (any status) is
+        returned unchanged with ``created=False`` — a duplicate enqueue can
+        never produce a second analysis or overwrite a finished one.
+        """
+        row = self.session.execute(
+            select(m.IntelligenceAnalysis).where(
+                m.IntelligenceAnalysis.fingerprint == fields["fingerprint"])
+        ).scalar_one_or_none()
+        if row is not None:
+            return row, False
+        row = m.IntelligenceAnalysis(**fields)
+        self.session.add(row)
+        self.session.commit()
+        return row, True
+
+    def get_analysis_by_fingerprint(self, fingerprint: str) -> m.IntelligenceAnalysis | None:
+        return self.session.execute(
+            select(m.IntelligenceAnalysis).where(
+                m.IntelligenceAnalysis.fingerprint == fingerprint)
+        ).scalar_one_or_none()
+
+    def get_analysis_by_signal_id(self, signal_id: int) -> m.IntelligenceAnalysis | None:
+        return self.session.execute(
+            select(m.IntelligenceAnalysis).where(
+                m.IntelligenceAnalysis.signal_id == signal_id)
+        ).scalar_one_or_none()
+
+    def claim_analysis(self, fingerprint: str, *, now_utc) -> bool:
+        """Atomically claim an analysis for processing.
+
+        Guarded transition ``queued|timeout|unavailable → running`` (sets
+        `claimed_at_utc`): only the winner returns True, so duplicate
+        jobs/sweeps cannot double-run. The two transient-failure statuses
+        are re-claimable (audit M-3: bounded sweep retry after a provider
+        outage); deterministic outcomes (`completed`, `provider_disabled`,
+        `malformed`) and a live `running` claim are never re-claimed.
+        """
+        stmt = (update(m.IntelligenceAnalysis)
+                .where(m.IntelligenceAnalysis.fingerprint == fingerprint,
+                       m.IntelligenceAnalysis.status.in_(
+                           ("queued", "timeout", "unavailable")))
+                .values(status="running", claimed_at_utc=now_utc))
+        result = self.session.execute(stmt)
+        self.session.commit()
+        return int(result.rowcount or 0) == 1
+
+    def reset_expired_analysis_claims(self, *, before_utc) -> int:
+        """Return stale `running` rows (crashed worker) to the queue."""
+        stmt = (update(m.IntelligenceAnalysis)
+                .where(m.IntelligenceAnalysis.status == "running",
+                       m.IntelligenceAnalysis.claimed_at_utc < before_utc)
+                .values(status="queued", claimed_at_utc=None))
+        result = self.session.execute(stmt)
+        self.session.commit()
+        return int(result.rowcount or 0)
+
+    def finish_analysis(self, fingerprint: str, fields: dict) -> m.IntelligenceAnalysis | None:
+        """Write the terminal analysis fields onto its row (single commit)."""
+        row = self.get_analysis_by_fingerprint(fingerprint)
+        if row is None:
+            return None
+        for name, value in fields.items():
+            if hasattr(row, name):
+                setattr(row, name, value)
+        self.session.commit()
+        return row
+
+    def attach_telegram_refs(self, fingerprint: str, refs: dict, *,
+                             signal_id=None, asset: str = "",
+                             model: str = "") -> m.IntelligenceAnalysis | None:
+        """Persist Telegram message ids onto the analysis row (Task 8).
+
+        Creates the queued row when the queue job was lost (journal path),
+        enriching asset/model from the signal row when available. First
+        writer wins: a row that already carries ids is never overwritten,
+        so duplicate payload/journal deliveries converge harmlessly.
+        """
+        clean = {}
+        for key, value in (refs or {}).items():
+            try:
+                clean[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        if not fingerprint or not clean:
+            return None
+        if signal_id is not None and (not asset or not model):
+            signal = self.session.get(m.Signal, signal_id)
+            if signal is not None:
+                asset = asset or signal.asset
+                model = model or signal.model
+                if signal_id is None:
+                    signal_id = signal.id
+        row, created = self.get_or_create_analysis({
+            "signal_id": signal_id, "fingerprint": fingerprint,
+            "asset": asset, "model": model, "scope": "signal",
+            "status": "queued", "provider": "none",
+            "telegram_message_ids": clean,
+        })
+        if not created and not row.telegram_message_ids:
+            row.telegram_message_ids = clean
+            self.session.commit()
+        return row
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 Task 6: intelligence API queries + retention. Read paths are
+    # paginated/bounded; retention deletes are batched off the request
+    # thread (retention worker) and never touch signals/trades.
+    # ------------------------------------------------------------------ #
+    def _page(self, stmt, count_stmt, *, limit: int, offset: int):
+        total = int(self.session.execute(count_stmt).scalar_one() or 0)
+        rows = list(self.session.execute(
+            stmt.limit(limit).offset(offset)).scalars().all())
+        return rows, total
+
+    def intelligence_news(self, *, asset=None, since_utc=None, until_utc=None,
+                          limit: int = 50, offset: int = 0):
+        """Stored news, newest-published first. Asset match uses the stored
+        JSON association list (quoted-exact text match, portable)."""
+        stmt = select(m.NewsItem)
+        count_stmt = select(func.count()).select_from(m.NewsItem)
+        if asset:
+            like = f'%"{asset}"%'
+            stmt = stmt.where(cast(m.NewsItem.assets, String).like(like))
+            count_stmt = count_stmt.where(cast(m.NewsItem.assets, String).like(like))
+        if since_utc is not None:
+            stmt = stmt.where(m.NewsItem.published_at_utc >= since_utc)
+            count_stmt = count_stmt.where(m.NewsItem.published_at_utc >= since_utc)
+        if until_utc is not None:
+            stmt = stmt.where(m.NewsItem.published_at_utc <= until_utc)
+            count_stmt = count_stmt.where(m.NewsItem.published_at_utc <= until_utc)
+        stmt = stmt.order_by(m.NewsItem.published_at_utc.desc(), m.NewsItem.id.desc())
+        return self._page(stmt, count_stmt, limit=limit, offset=offset)
+
+    def intelligence_events(self, *, currencies=None, from_utc=None, to_utc=None,
+                            importance=None, limit: int = 50, offset: int = 0):
+        """Calendar events by scheduled time (earliest first)."""
+        stmt = select(m.EconomicEvent)
+        count_stmt = select(func.count()).select_from(m.EconomicEvent)
+        conds = []
+        if currencies:
+            conds.append(m.EconomicEvent.currency.in_(
+                [str(c).upper() for c in currencies]))
+        if from_utc is not None:
+            conds.append(m.EconomicEvent.scheduled_at_utc >= from_utc)
+        if to_utc is not None:
+            conds.append(m.EconomicEvent.scheduled_at_utc <= to_utc)
+        if importance:
+            conds.append(m.EconomicEvent.importance == importance)
+        for cond in conds:
+            stmt = stmt.where(cond)
+            count_stmt = count_stmt.where(cond)
+        stmt = stmt.order_by(m.EconomicEvent.scheduled_at_utc.asc(),
+                             m.EconomicEvent.id.asc())
+        return self._page(stmt, count_stmt, limit=limit, offset=offset)
+
+    def intelligence_conditions(self, *, asset=None, limit: int = 50, offset: int = 0):
+        """Volatility snapshot history, newest-computed first."""
+        stmt = select(m.MarketConditionSnapshot)
+        count_stmt = select(func.count()).select_from(m.MarketConditionSnapshot)
+        if asset:
+            stmt = stmt.where(m.MarketConditionSnapshot.asset == asset)
+            count_stmt = count_stmt.where(m.MarketConditionSnapshot.asset == asset)
+        stmt = stmt.order_by(m.MarketConditionSnapshot.computed_at_utc.desc(),
+                             m.MarketConditionSnapshot.id.desc())
+        return self._page(stmt, count_stmt, limit=limit, offset=offset)
+
+    def latest_conditions_by_asset(self, asset=None):
+        """The newest snapshot per asset (one row each, bounded by asset count)."""
+        latest_id = (select(func.max(m.MarketConditionSnapshot.id))
+                     .group_by(m.MarketConditionSnapshot.asset))
+        stmt = select(m.MarketConditionSnapshot).where(
+            m.MarketConditionSnapshot.id.in_(latest_id))
+        if asset:
+            stmt = stmt.where(m.MarketConditionSnapshot.asset == asset)
+        stmt = stmt.order_by(m.MarketConditionSnapshot.asset.asc())
+        return list(self.session.execute(stmt).scalars().all())
+
+    def intelligence_analyses(self, *, asset=None, model=None, verdict=None,
+                              status=None, from_utc=None, to_utc=None,
+                              limit: int = 50, offset: int = 0):
+        """Signal analyses, newest-analysed first (id desc breaks ties;
+        never-analysed queued rows sort by creation via the id fallback)."""
+        stmt = select(m.IntelligenceAnalysis)
+        count_stmt = select(func.count()).select_from(m.IntelligenceAnalysis)
+        applied = []
+        if asset:
+            applied.append(m.IntelligenceAnalysis.asset == asset)
+        if model:
+            applied.append(m.IntelligenceAnalysis.model == model)
+        if verdict:
+            applied.append(m.IntelligenceAnalysis.verdict == verdict)
+        if status:
+            applied.append(m.IntelligenceAnalysis.status == status)
+        if from_utc is not None:
+            applied.append(m.IntelligenceAnalysis.analyzed_at_utc >= from_utc)
+        if to_utc is not None:
+            applied.append(m.IntelligenceAnalysis.analyzed_at_utc <= to_utc)
+        for cond in applied:
+            stmt = stmt.where(cond)
+            count_stmt = count_stmt.where(cond)
+        stmt = stmt.order_by(m.IntelligenceAnalysis.analyzed_at_utc.desc(),
+                             m.IntelligenceAnalysis.id.desc())
+        return self._page(stmt, count_stmt, limit=limit, offset=offset)
+
+    def intelligence_provider_runs(self, *, provider=None, kind=None,
+                                   limit: int = 50, offset: int = 0):
+        """Provider diagnostics, newest first."""
+        stmt = select(m.ProviderRun)
+        count_stmt = select(func.count()).select_from(m.ProviderRun)
+        if provider:
+            stmt = stmt.where(m.ProviderRun.provider == provider)
+            count_stmt = count_stmt.where(m.ProviderRun.provider == provider)
+        if kind:
+            stmt = stmt.where(m.ProviderRun.kind == kind)
+            count_stmt = count_stmt.where(m.ProviderRun.kind == kind)
+        stmt = stmt.order_by(m.ProviderRun.started_at_utc.desc(),
+                             m.ProviderRun.id.desc())
+        return self._page(stmt, count_stmt, limit=limit, offset=offset)
+
+    def count_intelligence_rows(self) -> dict:
+        """Row counts per intelligence table (retention stats)."""
+        tables = {
+            "news": m.NewsItem, "events": m.EconomicEvent,
+            "snapshots": m.MarketConditionSnapshot,
+            "analyses": m.IntelligenceAnalysis, "provider_runs": m.ProviderRun,
+        }
+        return {name: int(self.session.execute(
+            select(func.count()).select_from(model)).scalar_one() or 0)
+            for name, model in tables.items()}
+
+    def referenced_evidence_ids(self, *, since_utc=None):
+        """Evidence protected from retention by retained analyses.
+
+        Returns ``(news_ids, event_ids, volatility_keys)`` where volatility
+        keys are ``(asset, as_of_iso)`` tuples matching stored snapshots.
+        With ``since_utc`` only analyses created at/after it protect their
+        evidence (used when analyses themselves have a finite retention).
+        """
+        stmt = select(m.IntelligenceAnalysis.evidence_refs)
+        if since_utc is not None:
+            stmt = stmt.where(m.IntelligenceAnalysis.created_at_utc >= since_utc)
+        news_ids: set[int] = set()
+        event_ids: set[int] = set()
+        vol_keys: set[tuple[str, str]] = set()
+        for refs in self.session.execute(stmt).scalars():
+            for ref in refs or []:
+                if not isinstance(ref, dict):
+                    continue
+                ref_id = str(ref.get("id") or "")
+                kind = ref.get("kind")
+                try:
+                    if kind == "news" and ref_id.startswith("news:"):
+                        news_ids.add(int(ref_id.split(":", 1)[1]))
+                    elif kind == "event" and ref_id.startswith("event:"):
+                        event_ids.add(int(ref_id.split(":", 1)[1]))
+                    elif kind == "volatility" and "@" in ref_id:
+                        asset_part, iso = ref_id.split(":", 1)[1].split("@", 1)
+                        if iso:
+                            vol_keys.add((asset_part, iso))
+                except (TypeError, ValueError):
+                    continue
+        return news_ids, event_ids, vol_keys
+
+    def _delete_older_than(self, model, time_col, cutoff, *, limit: int,
+                           protect_ids=None, protect_keys=None, key_fn=None):
+        """Delete up to ``limit`` rows older than ``cutoff``, scanning by id
+        cursor so protected rows never stall progress. One commit per call.
+        Returns ``(deleted, skipped_protected)`` encountered while scanning."""
+        deleted = done_skip = 0
+        cursor = 0
+        while deleted < limit:
+            rows = list(self.session.execute(
+                select(model).where(time_col < cutoff, model.id > cursor)
+                .order_by(model.id.asc()).limit(1000)).scalars().all())
+            if not rows:
+                break
+            batch: list[int] = []
+            for row in rows:
+                cursor = row.id
+                if protect_ids is not None and row.id in protect_ids:
+                    done_skip += 1
+                    continue
+                if protect_keys is not None and key_fn(row) in protect_keys:
+                    done_skip += 1
+                    continue
+                batch.append(row.id)
+                if len(batch) >= limit - deleted:
+                    break
+            if batch:
+                self.session.execute(delete(model).where(model.id.in_(batch)))
+                self.session.commit()
+                deleted += len(batch)
+        return deleted, done_skip
+
+    def delete_news_older_than(self, cutoff, *, protect_ids=(), limit: int = 500):
+        return self._delete_older_than(
+            m.NewsItem, m.NewsItem.fetched_at_utc, cutoff, limit=limit,
+            protect_ids=set(protect_ids))
+
+    def delete_events_older_than(self, cutoff, *, protect_ids=(), limit: int = 500):
+        return self._delete_older_than(
+            m.EconomicEvent, m.EconomicEvent.scheduled_at_utc, cutoff,
+            limit=limit, protect_ids=set(protect_ids))
+
+    def delete_snapshots_older_than(self, cutoff, *, protect_keys=(), limit: int = 500):
+        def key_fn(row):
+            return (row.asset,
+                    row.as_of_candle_utc.isoformat() if row.as_of_candle_utc else None)
+        return self._delete_older_than(
+            m.MarketConditionSnapshot, m.MarketConditionSnapshot.computed_at_utc,
+            cutoff, limit=limit, protect_keys=set(protect_keys), key_fn=key_fn)
+
+    def delete_analyses_older_than(self, cutoff, *, limit: int = 500):
+        return self._delete_older_than(
+            m.IntelligenceAnalysis, m.IntelligenceAnalysis.created_at_utc,
+            cutoff, limit=limit)
+
+    def delete_provider_runs_older_than(self, cutoff, *, limit: int = 500):
+        return self._delete_older_than(
+            m.ProviderRun, m.ProviderRun.started_at_utc, cutoff, limit=limit)
 
     def recent_events(self, limit: int = 100) -> list[m.SystemEvent]:
         rows = self.session.execute(
