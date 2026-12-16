@@ -51,6 +51,7 @@ __all__ = [
     "DiagnosticsReport",
     "PerformanceReport",
     "build_report",
+    "money_metrics",
 ]
 
 _ENV_ORDER = (intel.ENV_PAPER, intel.ENV_BROKER, intel.ENV_BACKTEST)
@@ -158,6 +159,11 @@ def _money_metrics(records: list[ClosedTrade]) -> MoneyMetrics:
         swap=round(swap, _ROUND), fee=round(fee, _ROUND),
         net=round(gross + commission + swap + fee, _ROUND),
         unavailable_reason=reason)
+
+
+def money_metrics(records: list[ClosedTrade]) -> MoneyMetrics:
+    """Public name for the broker monetary aggregate (Phase 4 Task 2 reuse)."""
+    return _money_metrics(records)
 
 
 def _make_group(environment: str, model: str, asset: str | None,

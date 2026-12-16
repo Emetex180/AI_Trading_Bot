@@ -6,7 +6,9 @@
     <h1 class="page-title">Performance Intelligence</h1>
     <p class="page-sub">Evidence-based results per model, asset and session. Paper,
       broker and backtest results are kept separate and never merged; a result is
-      only as strong as its trade count says it is.</p>
+      only as strong as its trade count says it is. The health monitor below is
+      measurement and diagnosis only — it never changes a strategy, risk rule,
+      session or asset.</p>
   </div>
 </div>
 
@@ -134,6 +136,110 @@
   <div class="card-header">Data quality &amp; diagnostics</div>
   <div class="card-body">
     <ul class="mb-0" id="perf-diagnostics">
+      <li class="perf-note">Loading…</li>
+    </ul>
+  </div>
+</section>
+
+{# Phase 4 Task 2: read-only Model Performance & Health Monitor. Every value
+   below is rendered from /api/performance/monitor; no calculation happens in
+   the browser. #}
+<section class="card mb-4">
+  <div class="card-header">Model health assessment</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-health-table">
+      <thead><tr>
+        <th>Model</th><th>Source</th><th>Health status</th><th>Trades / sample</th>
+        <th>Expectancy</th><th>Completeness</th><th>Evidence behind classification</th>
+      </tr></thead>
+      <tbody><tr><td colspan="7" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card-footer perf-note">Health is only assigned when a source has at
+    least 30 closed verified trades and at least 80% environment-wide outcome
+    completeness. Backtest simulations are never used for a live health label;
+    nothing here enables or disables a model.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Model comparison</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-comparison-table">
+      <thead><tr>
+        <th>Model</th><th>Source</th><th>Trades (W / L / BE)</th><th>Win rate</th>
+        <th>Loss rate</th><th>Expectancy</th><th>Profit factor</th>
+        <th>Max drawdown R</th><th>Outcome-summary ratio</th><th>Comparable</th>
+        <th>Status / note</th>
+      </tr></thead>
+      <tbody><tr><td colspan="11" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <ul class="perf-note mb-0 px-3 pb-3" id="perf-comparison-notes"></ul>
+  <div class="card-footer perf-note">Models are compared within one source only,
+    using the same date range, outcome definition, cost treatment and inclusion
+    rules. Models below the evidence gate are never ranked.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Performance history — realized closed trades only</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-history-table">
+      <thead><tr>
+        <th>Period</th><th>Model</th><th>Source</th><th>Trades</th>
+        <th>W / L / BE</th><th>Win rate</th><th>Total R</th><th>Expectancy</th>
+      </tr></thead>
+      <tbody><tr><td colspan="8" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card-body">
+    <p class="perf-note mb-2">Rolling 20-trade expectancy (per source and model)</p>
+    <div class="perf-chart" id="perf-rolling-chart"><p class="perf-note mb-0">Loading…</p></div>
+    <p class="perf-note mb-0" id="perf-history-note"></p>
+  </div>
+  <div class="card-footer perf-note">Daily, weekly and monthly buckets are on the
+    New York calendar. Pending, incomplete and ambiguous outcomes are excluded and
+    never estimated; records without a realization time are left out of the buckets.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Model 2 diagnostics</div>
+  <div class="card-body">
+    <p class="perf-note" id="perf-model2-holds"></p>
+    <div id="perf-model2-diagnostics">
+      <p class="perf-note">Loading…</p>
+    </div>
+  </div>
+  <div class="card-footer perf-note">Descriptive statistics over stored closed
+    evidence only. Model 2's Q03/Q11 holds are untouched, and no cause of
+    underperformance is assumed or acted on.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Data quality &amp; confidence</div>
+  <div class="table-responsive table-scroll">
+    <table class="table table-hover mb-0" id="perf-quality-table">
+      <thead><tr>
+        <th>Source</th><th>Considered</th><th>Eligible closed</th><th>Excluded</th>
+        <th>Incomplete</th><th>Ambiguous</th><th>Still open</th><th>Not settled</th>
+        <th>Duplicates</th><th>Missing model</th><th>Completeness</th>
+        <th>Coverage period (entry, UTC)</th><th>Sufficient?</th><th>Reason</th>
+      </tr></thead>
+      <tbody><tr><td colspan="14" class="empty-state">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card-body">
+    <ul class="mb-0" id="perf-quality-notes"></ul>
+  </div>
+  <div class="card-footer perf-note">Outcome-source ratio is the share of counted
+    trades whose fields came from a finalized TradeOutcome record rather than the
+    legacy fallback. Backtest records are historical simulations and are never
+    substituted for paper or broker results.</div>
+</section>
+
+<section class="card mb-4">
+  <div class="card-header">Methodology &amp; thresholds</div>
+  <div class="card-body">
+    <ul class="mb-0" id="perf-methodology">
       <li class="perf-note">Loading…</li>
     </ul>
   </div>

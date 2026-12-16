@@ -155,6 +155,16 @@ class ClosedTrade:
     money_commission: float | None = None
     money_swap: float | None = None
     money_fee: float | None = None
+    # Phase 4 Task 2 read-only metadata. These fields are ignored by the core
+    # metrics engine (compute_metrics) and exist so the health monitor can
+    # disclose duration and evidence provenance without re-querying the DB.
+    # ``duration_minutes`` is set only when the normalizer had two reliable
+    # timestamps for the trade; ``record_source`` is "outcome" (finalized
+    # TradeOutcome), "legacy" (Phase 2 fallback derivation) or "backtest".
+    duration_minutes: float | None = None
+    record_source: str = ""
+    path_status: str = ""
+    path_reason: str = ""
 
     def __post_init__(self) -> None:
         value = self.pnl_r
@@ -176,6 +186,14 @@ class ClosedTrade:
                 raise ValueError(
                     f"{field_name} must be None or a finite number, got {money!r}")
             object.__setattr__(self, field_name, float(money))
+        duration = self.duration_minutes
+        if duration is not None:
+            if isinstance(duration, bool) or not isinstance(duration, Number) \
+                    or not math.isfinite(float(duration)) or float(duration) < 0:
+                raise ValueError(
+                    f"duration_minutes must be None or a non-negative finite "
+                    f"number, got {duration!r}")
+            object.__setattr__(self, "duration_minutes", float(duration))
 
     @property
     def sort_time(self) -> datetime:

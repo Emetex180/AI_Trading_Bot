@@ -905,6 +905,51 @@ def register_api(app) -> None:
         """Model x session performance by environment (Phase 2, Task 6)."""
         return _performance_payload("session")
 
+    @app.get("/api/performance/monitor")
+    @admin_required
+    def api_performance_monitor():
+        """Phase 4 Task 2 read-only model performance & health monitor.
+
+        Advisory measurement only. The report is built from the same Phase 2
+        normalized records behind ``/api/performance*``; ``date_from``/
+        ``date_to`` (NY dates, same parsing as the Phase 2 endpoints) and the
+        optional exact-match ``model``/``environment`` filters restrict the
+        view. Nothing here changes any trading behaviour.
+        """
+        from trading.monitor import build_monitor_report, report_to_dict
+
+        headers = {"Cache-Control": "no-store"}
+        date_from, date_to, error = _performance_bounds()
+        if error is not None:
+            response, status = error
+            return response, status, headers
+        model = (request.args.get("model") or "").strip() or None
+        environment = (request.args.get("environment") or "").strip() or None
+        if model is not None and model not in KNOWN_MODELS:
+            return jsonify(ok=False, reason="invalid_model"), 400, headers
+        if environment is not None and environment not in _PERFORMANCE_ENVIRONMENTS:
+            return jsonify(ok=False, reason="invalid_environment"), 400, headers
+        try:
+            report = build_monitor_report(
+                g.repo, date_from=date_from, date_to=date_to,
+                models=(model,) if model else None,
+                environments=(environment,) if environment else None)
+        except SQLAlchemyError:
+            g.repo.session.rollback()
+            return jsonify(available=False, reason="monitor_unavailable"), 503, headers
+        except ValueError:
+            return jsonify(ok=False, reason="invalid_range"), 400, headers
+        payload = report_to_dict(report)
+        return (jsonify(available=True,
+                        report=payload,
+                        filters={
+                            "date_from": (date_from.isoformat() + "Z") if date_from else None,
+                            "date_to": (date_to.isoformat() + "Z") if date_to else None,
+                            "model": model,
+                            "environment": environment,
+                        }),
+                200, headers)
+
     @app.get("/api/status")
     @admin_required
     def api_status():

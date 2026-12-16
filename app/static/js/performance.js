@@ -366,6 +366,377 @@
     }
   }
 
+  // ------------------------------------------------------- Task 2 monitor --
+  // Read-only Model Performance & Health Monitor (/api/performance/monitor).
+  // All figures arrive pre-computed; this section only formats them.
+  var HEALTH_TONES = {
+    healthy: "success",
+    caution: "warning",
+    unhealthy: "danger",
+    insufficient_evidence: "secondary",
+    simulation_not_assessed: "info",
+  };
+  var HEALTH_TEXT = {
+    healthy: "Healthy",
+    caution: "Caution",
+    unhealthy: "Unhealthy",
+    insufficient_evidence: "Insufficient evidence",
+    simulation_not_assessed: "Simulation — not assessed",
+  };
+  var STRENGTH_TONES = {
+    stronger: "success",
+    weaker: "danger",
+    neutral: "secondary",
+    insufficient_evidence: "warning",
+    no_data: "secondary",
+  };
+  var STRENGTH_TEXT = {
+    stronger: "Stronger",
+    weaker: "Weaker",
+    neutral: "Neutral",
+    insufficient_evidence: "Insufficient evidence",
+    no_data: "No data",
+  };
+
+  function modelName(model) {
+    return model ? model.replace("_", " ") : "Unattributed";
+  }
+
+  function monitorParams(filters) {
+    var params = new URLSearchParams();
+    ["date_from", "date_to", "model", "environment"].forEach(function (k) {
+      if (filters[k]) params.set(k, filters[k]);
+    });
+    var text = params.toString();
+    return text ? "?" + text : "";
+  }
+
+  function badge(text, tone) {
+    return el("span", text, "badge tone-" + (tone || "secondary"));
+  }
+
+  function coverageText(coverage) {
+    if (!coverage) return "—";
+    var first = coverage.first_entry_utc;
+    var last = coverage.last_entry_utc;
+    if (!first && !last) return "No dated records";
+    return (first ? formatNY(Date.parse(first)) : "…") + " → " +
+           (last ? formatNY(Date.parse(last)) : "…");
+  }
+
+  function renderHealth(report) {
+    var tbody = clearTable("perf-health-table");
+    var rows = report.model_performance || [];
+    if (!rows.length) {
+      emptyRow(tbody, 7, "No models in the current filters.");
+      return;
+    }
+    rows.forEach(function (p) {
+      var h = p.health || {};
+      var tr = el("tr");
+      cell(tr, modelName(p.model));
+      cell(tr, p.source_label || p.environment);
+      var statusTd = cell(tr, null);
+      statusTd.appendChild(badge(
+        HEALTH_TEXT[h.status] || h.status || "—",
+        HEALTH_TONES[h.status]));
+      var sampleTd = cell(tr, null);
+      sampleTd.appendChild(document.createTextNode(
+        p.metrics.n_trades + " trades "));
+      sampleTd.appendChild(badge(p.metrics.sample_label, "secondary"));
+      cell(tr, signed(p.metrics.expectancy_r, 2), signedClass(p.metrics.expectancy_r));
+      cell(tr, pct(h.evidence ? h.evidence.environment_completeness_ratio : null));
+      var evidenceTd = cell(tr, null);
+      var ul = el("ul", null, "mb-0 perf-note");
+      (h.explanation || []).forEach(function (line) {
+        ul.appendChild(el("li", line));
+      });
+      evidenceTd.appendChild(ul);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderComparison(report) {
+    var tbody = clearTable("perf-comparison-table");
+    var notesList = document.getElementById("perf-comparison-notes");
+    notesList.textContent = "";
+    var comparisons = report.comparisons || [];
+    if (!comparisons.length) {
+      emptyRow(tbody, 11, "No comparison rows in the current filters.");
+      return;
+    }
+    comparisons.forEach(function (cmp) {
+      (cmp.notes || []).forEach(function (note) {
+        notesList.appendChild(el("li", "[" + (cmp.source_label || cmp.environment) + "] " + note));
+      });
+    });
+    var count = 0;
+    comparisons.forEach(function (cmp) {
+      var ranked = cmp.ranked_models || [];
+      (cmp.rows || []).forEach(function (row) {
+        count++;
+        var tr = el("tr");
+        cell(tr, modelName(row.model));
+        cell(tr, cmp.source_label || cmp.environment);
+        cell(tr, row.metrics.n_trades + " (" + row.metrics.wins + "W / " +
+                  row.metrics.losses + "L / " + row.metrics.breakevens + "BE)");
+        cell(tr, pct(row.metrics.win_rate));
+        cell(tr, pct(row.loss_rate));
+        cell(tr, signed(row.metrics.expectancy_r, 2), signedClass(row.metrics.expectancy_r));
+        cell(tr, fixed(row.metrics.profit_factor, 2));
+        cell(tr, fixed(row.metrics.max_drawdown_r, 2));
+        cell(tr, pct(row.outcome_source_ratio));
+        var compTd = cell(tr, null);
+        compTd.appendChild(badge(row.evidence_sufficient ? "Yes" : "No",
+                                 row.evidence_sufficient ? "success" : "warning"));
+        var rankIndex = ranked.indexOf(row.model);
+        var statusText = row.evidence_sufficient
+          ? (rankIndex >= 0 ? "Rank " + (rankIndex + 1) + " (by expectancy R)" : "Meets evidence gate; no rank")
+          : row.evidence_note;
+        cell(tr, statusText);
+        tbody.appendChild(tr);
+      });
+    });
+    if (!count) {
+      emptyRow(tbody, 11, "No comparison rows in the current filters.");
+    }
+  }
+
+  function historyRows(periodLabel, buckets, p) {
+    return (buckets || []).map(function (b) {
+      return { period: periodLabel + " " + b.period, model: p.model,
+               source: p.source_label || p.environment, bucket: b };
+    });
+  }
+
+  function renderHistory(report, charts) {
+    var tbody = clearTable("perf-history-table");
+    var rows = [];
+    (report.model_performance || []).forEach(function (p) {
+      var h = p.history || {};
+      rows = rows.concat(historyRows("Monthly", h.monthly, p));
+      rows = rows.concat(historyRows("Weekly", h.weekly, p));
+      var daily = h.daily || [];
+      rows = rows.concat(historyRows("Daily", daily.slice(-14), p));
+    });
+    if (!rows.length) {
+      emptyRow(tbody, 8, "No realized closed trades in the current filters.");
+    } else {
+      rows.forEach(function (item) {
+        var b = item.bucket;
+        var tr = el("tr");
+        cell(tr, item.period);
+        cell(tr, modelName(item.model));
+        cell(tr, item.source);
+        cell(tr, b.n_trades);
+        cell(tr, b.wins + " / " + b.losses + " / " + b.breakevens);
+        cell(tr, pct(b.win_rate));
+        cell(tr, signed(b.total_r, 2), signedClass(b.total_r));
+        cell(tr, signed(b.expectancy_r, 2), signedClass(b.expectancy_r));
+        tbody.appendChild(tr);
+      });
+    }
+
+    var host = document.getElementById("perf-rolling-chart");
+    host.textContent = "";
+    var datasets = [];
+    var palette = ["#818cf8", "#34d399", "#fbbf24", "#f472b6", "#22d3ee", "#a78bfa",
+                   "#fb7185", "#4ade80", "#60a5fa"];
+    var colorIndex = 0;
+    (report.model_performance || []).forEach(function (p) {
+      var h = p.history || {};
+      var rolling = h.rolling || [];
+      if (rolling.length < 2) return;
+      var marks = rolling.map(function (pt) {
+        var x = pt.at_utc ? Date.parse(pt.at_utc) : null;
+        return { x: x === null || isNaN(x) ? pt.index : x, y: pt.expectancy_r };
+      });
+      datasets.push({
+        label: modelName(p.model) + " · " + (p.source_label || p.environment),
+        data: marks,
+        borderColor: palette[colorIndex % palette.length],
+        backgroundColor: palette[colorIndex % palette.length],
+        borderWidth: 2, pointRadius: 0, pointHoverRadius: 3, tension: 0, fill: false,
+      });
+      colorIndex++;
+    });
+    var historyNote = document.getElementById("perf-history-note");
+    var notes = [];
+    (report.model_performance || []).forEach(function (p) {
+      if (p.history && p.history.undated_records) {
+        notes.push(modelName(p.model) + " · " + (p.source_label || p.environment) +
+                   ": " + p.history.undated_records + " undated record(s) left out of the buckets.");
+      }
+    });
+    historyNote.textContent = notes.length ? notes.join(" ") :
+      "Realized closed verified trades only; pending, incomplete and ambiguous outcomes are excluded.";
+    if (!datasets.length) {
+      host.appendChild(el("p", "No rolling window yet (needs more than 20 closed trades per source and model).", "perf-note mb-0"));
+      return;
+    }
+    if (!window.Chart) {
+      host.appendChild(el("p", "Chart library unavailable; rolling values are in the monitor API.", "perf-note mb-0"));
+      return;
+    }
+    var wrap = el("div", null, "perf-chart");
+    var canvas = el("canvas");
+    wrap.appendChild(canvas);
+    host.appendChild(wrap);
+    charts.push(new Chart(canvas, {
+      type: "line",
+      data: { datasets: datasets },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
+        plugins: { legend: { display: true } },
+        scales: { x: { display: false }, y: { display: true } },
+        animation: false,
+      },
+    }));
+  }
+
+  function breakdownTable(rows, caption) {
+    var wrap = el("div", null, "table-responsive table-scroll mb-2");
+    var table = el("table", null, "table table-hover mb-0");
+    var head = el("thead");
+    var hr = el("tr");
+    ["Key", "Trades", "Win rate", "Loss rate", "Total R", "Expectancy", "Strength"].forEach(function (h) {
+      hr.appendChild(el("th", h));
+    });
+    head.appendChild(hr);
+    table.appendChild(head);
+    var tbody = el("tbody");
+    if (!rows || !rows.length) {
+      var empty = el("tr");
+      cell(empty, "No trades for this source.", "empty-state").colSpan = 7;
+      tbody.appendChild(empty);
+    } else {
+      rows.forEach(function (r) {
+        var tr = el("tr");
+        cell(tr, r.label || r.key || "—");
+        cell(tr, r.metrics.n_trades);
+        cell(tr, pct(r.metrics.win_rate));
+        cell(tr, pct(r.loss_rate));
+        cell(tr, signed(r.metrics.total_r, 2), signedClass(r.metrics.total_r));
+        cell(tr, signed(r.metrics.expectancy_r, 2), signedClass(r.metrics.expectancy_r));
+        var td = cell(tr, null);
+        td.appendChild(badge(STRENGTH_TEXT[r.strength] || r.strength,
+                             STRENGTH_TONES[r.strength]));
+        tbody.appendChild(tr);
+      });
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    var p = el("p", caption, "perf-note mb-0");
+    return [p, wrap];
+  }
+
+  function renderModel2(report) {
+    var holds = document.getElementById("perf-model2-holds");
+    var host = document.getElementById("perf-model2-diagnostics");
+    host.textContent = "";
+    var diag = report.model2_diagnostics;
+    if (!diag) {
+      holds.textContent = "";
+      host.appendChild(el("p", "Model 2 diagnostics unavailable.", "perf-note mb-0"));
+      return;
+    }
+    holds.textContent = diag.holds_note || "";
+    (diag.environments || []).forEach(function (env) {
+      host.appendChild(el("h2", (env.source_label || env.environment) + " — " +
+                                 env.n_trades + " closed trade(s), " + env.sample_label,
+                          "h6 mt-3"));
+      var ul = el("ul", null, "mb-2");
+      (env.statements || []).forEach(function (line) {
+        ul.appendChild(el("li", line, "perf-note"));
+      });
+      host.appendChild(ul);
+      var parts = breakdownTable(env.sessions, "Sessions — stronger/weaker requires 10+ closed trades.");
+      parts.forEach(function (n) { host.appendChild(n); });
+      var assetParts = breakdownTable(env.assets, "Assets — stronger/weaker requires 10+ closed trades; no asset is automatically removed or disabled.");
+      assetParts.forEach(function (n) { host.appendChild(n); });
+    });
+    host.appendChild(el("p", diag.causal_note || "", "perf-note mb-0 mt-2"));
+  }
+
+  function renderQuality(report) {
+    var tbody = clearTable("perf-quality-table");
+    var notesList = document.getElementById("perf-quality-notes");
+    notesList.textContent = "";
+    (report.data_quality || []).forEach(function (q) {
+      var c = q.exclusion_categories || {};
+      var tr = el("tr");
+      cell(tr, q.source_label || q.environment);
+      cell(tr, q.considered);
+      cell(tr, q.eligible_closed);
+      cell(tr, q.excluded_total);
+      cell(tr, c.incomplete);
+      cell(tr, c.ambiguous);
+      cell(tr, c.still_open);
+      cell(tr, c.not_settled);
+      cell(tr, c.duplicate);
+      cell(tr, q.missing_model_attribution);
+      cell(tr, pct(q.completeness_ratio));
+      cell(tr, coverageText(q.coverage));
+      var suf = cell(tr, null);
+      suf.appendChild(badge(q.sample_sufficient_for_performance_assessment ? "Yes" : "No",
+                            q.sample_sufficient_for_performance_assessment ? "success" : "warning"));
+      cell(tr, q.sufficiency_reason);
+      tbody.appendChild(tr);
+      (q.notes || []).forEach(function (note) {
+        notesList.appendChild(el("li", "[" + (q.source_label || q.environment) + "] " + note, "perf-note"));
+      });
+      var inv = q.outcome_inventory;
+      if (inv && inv.total_rows) {
+        notesList.appendChild(el("li",
+          "[" + (q.source_label || q.environment) + "] TradeOutcome rows: " +
+          inv.total_rows + " total (" + inv.closed_rows + " closed, " + inv.open_rows +
+          " open); closed paths COMPLETE " + inv.closed_path_complete + ", INCOMPLETE " +
+          inv.closed_path_incomplete + "; open ambiguous-claim holds " + inv.open_ambiguous_claims +
+          ", unverified-offset holds " + inv.open_unverified_offset +
+          "; missing model attribution " + inv.missing_model_attribution + ".",
+          "perf-note"));
+      }
+    });
+    if (!(report.data_quality || []).length) {
+      emptyRow(tbody, 14, "No data-quality rows in the current filters.");
+    }
+  }
+
+  function renderMethodology(report) {
+    var list = document.getElementById("perf-methodology");
+    list.textContent = "";
+    var m = report.methodology || {};
+    if (!Object.keys(m).length) {
+      list.appendChild(el("li", "No methodology metadata returned.", "perf-note"));
+      return;
+    }
+    var lines = [
+      "Minimum closed verified trades for a health label: " + m.min_closed_trades +
+        " (" + m.min_closed_trades_basis + ").",
+      "Minimum environment-wide outcome completeness: " +
+        (m.min_completeness !== undefined ? (Number(m.min_completeness) * 100).toFixed(0) + "%" : "—") +
+        " (" + m.min_completeness_basis + ").",
+      "Recent window: last " + m.recent_window_trades + " closed trades.",
+      "Extended losing streak flag: " + m.extended_loss_streak + " consecutive losses (" +
+        m.extended_loss_streak_basis + ").",
+      "Full giveback flag: " + m.full_giveback_basis + ".",
+      "Recent negative expectancy flag: " + m.recent_negative_flag_basis + ".",
+      "Session/asset stronger/weaker labels require " + m.strength_min_trades +
+        " closed trades (" + m.strength_min_trades_basis + "); nothing is auto-disabled.",
+      "Rolling history window: " + m.rolling_window_trades + " closed trades.",
+      "Statuses: " + Object.keys(m.statuses || {}).map(function (k) {
+        return k + " = " + m.statuses[k];
+      }).join("; ") + ".",
+      "Health applies to: " + (m.health_applies_to || []).join(", ") +
+        ". Environments are never merged: " + (m.environments_never_merged ? "yes" : "no") + ".",
+      "History includes: " + m.history_includes + ".",
+    ];
+    lines.forEach(function (line) {
+      list.appendChild(el("li", line, "perf-note"));
+    });
+  }
+
   // ----------------------------------------------------------------- load --
   function fetchJson(url, signal) {
     return fetch(url, { headers: { Accept: "application/json" },
@@ -385,6 +756,30 @@
     charts = [];
   }
 
+  function monitorUnavailable() {
+    [["perf-health-table", 7], ["perf-comparison-table", 11],
+     ["perf-history-table", 8], ["perf-quality-table", 14]].forEach(function (pair) {
+      var tbody = clearTable(pair[0]);
+      var tr = el("tr");
+      cell(tr, "Health monitor data unavailable.", "empty-state").colSpan = pair[1];
+      tbody.appendChild(tr);
+    });
+    document.getElementById("perf-model2-holds").textContent = "";
+    var host = document.getElementById("perf-model2-diagnostics");
+    host.textContent = "";
+    host.appendChild(el("p", "Model 2 diagnostics unavailable.", "perf-note mb-0"));
+    var list = document.getElementById("perf-methodology");
+    list.textContent = "";
+    list.appendChild(el("li", "Methodology unavailable.", "perf-note"));
+  }
+
+  function fetchMonitor(url, signal) {
+    return fetchJson(url, signal).catch(function (monitorError) {
+      if (monitorError && monitorError.name === "AbortError") throw monitorError;
+      return null;  // the Phase 2 sections still render; monitor shows unavailable
+    });
+  }
+
   function load() {
     if (controller) controller.abort();
     controller = new AbortController();
@@ -399,6 +794,7 @@
       fetchJson("/api/performance" + queryString(filters, null, null), signal),
       fetchJson("/api/performance/assets" + queryString(filters, "asset", filters.asset), signal),
       fetchJson("/api/performance/sessions" + queryString(filters, "session", filters.session), signal),
+      fetchMonitor("/api/performance/monitor" + monitorParams(filters), signal),
     ]).then(function (payloads) {
       destroyCharts();
       renderModel(payloads[0]);
@@ -406,6 +802,17 @@
       renderSessions(payloads[2]);
       renderMoney(payloads[0]);
       renderDiagnostics(payloads[0]);
+      if (payloads[3] && payloads[3].report) {
+        var report = payloads[3].report;
+        renderHealth(report);
+        renderComparison(report);
+        renderHistory(report, charts);
+        renderModel2(report);
+        renderQuality(report);
+        renderMethodology(report);
+      } else {
+        monitorUnavailable();
+      }
       statusEl.textContent = "";
       if (updatedEl) {
         var now = new Date();

@@ -162,6 +162,25 @@ def _closed_outcomes_by_trade(repo, environment: str) -> dict[int, object]:
             if row.trade_id is not None}
 
 
+def _duration_minutes(start, end) -> float | None:
+    """Minutes between two reliable naive-UTC instants, or None.
+
+    Only called with timestamps whose meaning supports a duration: paper
+    signal-entry -> settlement bar, verified broker fill -> verified fill,
+    or a backtest's own entry -> exit. A missing or negative span yields None
+    rather than a guessed value.
+    """
+    if start is None or end is None:
+        return None
+    try:
+        seconds = (end - start).total_seconds()
+    except TypeError:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds / 60.0
+
+
 def _record_from_outcome(row) -> ClosedTrade | None:
     """ClosedTrade from a finalized outcome row, or None when unusable.
 
@@ -171,6 +190,14 @@ def _record_from_outcome(row) -> ClosedTrade | None:
     """
     if row is None or not _finite(row.pnl_r):
         return None
+    if row.environment == ENV_BROKER:
+        # Actual broker duration uses the verified fill instants only; the
+        # signal time is never substituted for a fill time.
+        duration = _duration_minutes(
+            getattr(row, "entry_fill_time_utc", None),
+            getattr(row, "exit_fill_time_utc", None))
+    else:
+        duration = _duration_minutes(row.entry_time_utc, row.exit_time_utc)
     try:
         return ClosedTrade(
             pnl_r=float(row.pnl_r), entry_time=row.entry_time_utc,
@@ -178,7 +205,10 @@ def _record_from_outcome(row) -> ClosedTrade | None:
             session_key=row.session_key or "", direction=row.direction or "",
             model=row.model or "", environment=row.environment or "",
             money_profit=row.money_profit, money_commission=row.money_commission,
-            money_swap=row.money_swap, money_fee=row.money_fee)
+            money_swap=row.money_swap, money_fee=row.money_fee,
+            duration_minutes=duration, record_source="outcome",
+            path_status=getattr(row, "path_status", "") or "",
+            path_reason=getattr(row, "path_reason", "") or "")
     except ValueError:
         return None
 
@@ -237,6 +267,9 @@ def paper_closed_trades(repo, model: str | None = None) -> NormalizedTrades:
                 direction=trade.direction,
                 model=signal.model,
                 environment=ENV_PAPER,
+                duration_minutes=_duration_minutes(
+                    signal.entry_time_utc, trade.exit_time_utc),
+                record_source="legacy",
             )
         settled.append((trade.id, trade.fingerprint or "", record))
 
@@ -540,6 +573,7 @@ def _finish_broker(trade, signal, details, in_deals, out_deals, risk):
         money_commission=money_commission,
         money_swap=money_swap,
         money_fee=money_fee,
+        record_source="legacy",
     )
     return BrokerFillEvidence(
         record=record, entry_vwap=entry_vwap, exit_vwap=exit_vwap,
@@ -705,5 +739,8 @@ def backtest_closed_trades(repo, model: str | None = None) -> NormalizedTrades:
             direction=bt_trade.direction,
             model=attributed,
             environment=ENV_BACKTEST,
+            duration_minutes=_duration_minutes(
+                bt_trade.entry_time_utc, bt_trade.exit_time_utc),
+            record_source="backtest",
         ))
     return _finish(ENV_BACKTEST, records, considered, reasons)
