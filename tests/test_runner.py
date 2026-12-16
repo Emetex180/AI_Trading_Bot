@@ -1618,3 +1618,71 @@ def test_the_broker_clock_block_is_announced_once_not_every_poll(tmp_path, monke
     errors = [e for e in repo.recent_events(limit=50) if e.level == "ERROR"]
     assert len(errors) == 1, [e.message for e in errors]
 
+
+
+def test_the_live_loop_captures_paper_outcomes_when_enabled(tmp_path, monkeypatch):
+    """Runner-level wiring: capture enabled drives the open paper path.
+
+    The capture code is exercised through the real live loop with injected MT5
+    collaborators only. No terminal, production database or `.env` is touched,
+    and the setting is enabled solely in this test's settings snapshot.
+    """
+    from database import models as m
+    from trading import outcomes as oc
+
+    settings, maker = _env(tmp_path, monkeypatch)
+    clock = _Clock(MON_1000)
+    monkeypatch.setattr(tu, "now_ny", clock.now_ny)
+    monkeypatch.setattr(tu, "now_utc", clock.now_utc)
+    entry = tu.ny_to_utc(MON_1000) - timedelta(minutes=2)
+    bars = [make_candle(entry + timedelta(minutes=i), 100.0, 101.0, 99.0, 100.5)
+            for i in (1, 2)]
+
+    class _PollingMarket(_FakeMarket):
+        def poll_closed_candles(self, symbol, lookback=3):
+            self.polls += 1
+            self.lookbacks.append(lookback)
+            return list(self._candles)
+
+    market = _PollingMarket(candles=bars)
+    with Repository(session=maker()) as seed:
+        signal = m.Signal(
+            fingerprint="paper-capture", asset="TEST", direction="buy",
+            entry=100.0, sl=98.0, tp=104.0, entry_time_utc=entry,
+            entry_time_ny=entry, session_keys=["ny_am"], session_primary="ny_am",
+            rr=2.0, model="MODEL_3", model_meta="{}", status="APPROVED")
+        seed.session.add(signal)
+        seed.session.flush()
+        trade = m.Trade(
+            signal_id=signal.id, fingerprint="paper-capture", asset="TEST",
+            symbol="TEST", direction="buy", entry=100.0, sl=98.0, tp=104.0,
+            lots=0.0, status="SKIPPED",
+            reason="model3_paper_forward_test_no_broker_order",
+            requested_at_utc=entry, outcome="OPEN", pnl_r=0.0)
+        seed.session.add(trade)
+        seed.session.commit()
+        trade_id = trade.id
+
+    jobs, _ = _gated(
+        replace(settings, trade_outcome_capture_enabled=True,
+                scanner_poll_interval_ms=50),
+        maker, market=market)
+    assert jobs.start_live()["ok"] is True
+    try:
+        assert _wait_for(lambda: market.polls > 0)
+
+        def captured() -> bool:
+            with Repository(session=maker()) as reader:
+                row = reader.trade_outcome_for_trade(trade_id)
+                return row is not None and row.path_bars >= 2
+
+        assert _wait_for(captured)
+    finally:
+        jobs.stop_live(timeout=5)
+
+    with Repository(session=maker()) as reader:
+        row = reader.trade_outcome_for_trade(trade_id)
+        assert row is not None
+        assert row.environment == "paper" and row.state == oc.STATE_OPEN
+        assert row.path_bars >= 2
+        assert row.path_first_bar_utc == entry + timedelta(minutes=1)

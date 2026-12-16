@@ -499,6 +499,12 @@ class Settings:
     # Opt-in, read-only reconciliation in the existing live MT5 worker.
     broker_reconciliation_enabled: bool = False
 
+    # Phase 4 A2: passive forward trade-outcome capture (paper/broker outcome
+    # rows plus MFE/MAE over closed M1 bars). Default OFF; when off no capture
+    # code runs at all. Enabling it never changes a signal, order, risk
+    # decision or settlement — capture is advisory evidence only.
+    trade_outcome_capture_enabled: bool = False
+
     @property
     def effective_auto_trading(self) -> bool:
         """The value every gate, log line and badge must read.
@@ -705,6 +711,7 @@ def _build_settings() -> Settings:
         risk_emergency_stop=_env_emergency_stop(),
         risk_telegram_alerts=_env_bool("RISK_TELEGRAM_ALERTS"),
         broker_reconciliation_enabled=_env_bool("BROKER_RECONCILIATION_ENABLED"),
+        trade_outcome_capture_enabled=_env_bool("TRADE_OUTCOME_CAPTURE_ENABLED"),
     )
 
 

@@ -21,6 +21,7 @@ from sqlalchemy import (and_, cast, create_engine, delete, event, func, inspect,
                         or_, select, String, text, true, update)
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
+from backtesting.attribution import attribution_to_store
 from config import Settings, get_settings
 from trading import time_utils as tu
 from trading.execution_trace import ExecutionTrace, order_facts, position_fact
@@ -118,6 +119,52 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("users", "deleted_at", "DATETIME"),
     ("users", "password_changed_at", "DATETIME"),
     ("engine_state", "operator_snapshot", "JSON NOT NULL DEFAULT '{}'"),
+    # Phase 4 A1: backtest model attribution and trade-path metadata. Additive
+    # only. ``backtests.model`` is nullable with no SQL default: every row that
+    # already exists keeps NULL, which is the honest value ("the run recorded
+    # no model"), and a server default would silently claim Model 1.
+    ("backtests", "model", "VARCHAR(16)"),
+    ("backtest_trades", "mfe_price", "FLOAT"),
+    ("backtest_trades", "mae_price", "FLOAT"),
+    ("backtest_trades", "mfe_r", "FLOAT"),
+    ("backtest_trades", "mae_r", "FLOAT"),
+    ("backtest_trades", "bars_to_mfe", "INTEGER"),
+    ("backtest_trades", "bars_to_mae", "INTEGER"),
+    ("backtest_trades", "path_json", "TEXT"),
+    # Phase 4 A2: trade outcome capture. Added to a database that already has
+    # the A1 ``trade_outcomes`` table; a fresh database gets them from the
+    # model. Empty/default values mean "not recorded", never a substituted fact.
+    ("trade_outcomes", "state", "VARCHAR(16) NOT NULL DEFAULT ''"),
+    ("trade_outcomes", "trade_id", "INTEGER"),
+    ("trade_outcomes", "account_key", "VARCHAR(64)"),
+    ("trade_outcomes", "position_identity", "VARCHAR(64)"),
+    ("trade_outcomes", "order_time_utc", "DATETIME"),
+    ("trade_outcomes", "entry_fill_msc", "INTEGER"),
+    ("trade_outcomes", "exit_fill_msc", "INTEGER"),
+    ("trade_outcomes", "risk_points", "FLOAT"),
+    ("trade_outcomes", "money_profit", "FLOAT"),
+    ("trade_outcomes", "money_commission", "FLOAT"),
+    ("trade_outcomes", "money_swap", "FLOAT"),
+    ("trade_outcomes", "money_fee", "FLOAT"),
+    ("trade_outcomes", "mfe_price", "FLOAT"),
+    ("trade_outcomes", "mae_price", "FLOAT"),
+    ("trade_outcomes", "mfe_r", "FLOAT"),
+    ("trade_outcomes", "mae_r", "FLOAT"),
+    ("trade_outcomes", "bars_to_mfe", "INTEGER"),
+    ("trade_outcomes", "bars_to_mae", "INTEGER"),
+    ("trade_outcomes", "path_status", "VARCHAR(16) NOT NULL DEFAULT ''"),
+    ("trade_outcomes", "path_last_bar_utc", "DATETIME"),
+    ("trade_outcomes", "path_bars", "INTEGER NOT NULL DEFAULT 0"),
+    ("trade_outcomes", "path_gap_bars", "INTEGER NOT NULL DEFAULT 0"),
+    ("trade_outcomes", "finalized_at_utc", "DATETIME"),
+    # Phase 4 A3: verified broker fill-time anchoring for the MFE/MAE path.
+    ("trade_outcomes", "broker_offset_hours", "FLOAT"),
+    ("trade_outcomes", "broker_offset_source", "VARCHAR(16)"),
+    ("trade_outcomes", "entry_fill_time_utc", "DATETIME"),
+    ("trade_outcomes", "exit_fill_time_utc", "DATETIME"),
+    ("trade_outcomes", "path_first_bar_utc", "DATETIME"),
+    ("trade_outcomes", "path_reason", "VARCHAR(48) NOT NULL DEFAULT ''"),
+    ("trade_outcomes", "path_json", "TEXT"),
 )
 
 # Indexes to (re)assert on every startup. Safe because ``IF NOT EXISTS`` is
@@ -129,6 +176,28 @@ _ENSURED_INDEXES: tuple[tuple[str, str, str], ...] = (
     # ``create_all`` would have built, so filtering by model is fast either way.
     ("ix_signals_model", "signals", "model"),
     ("ix_execution_events_stage", "execution_events", "stage"),
+    # Phase 4 A1. The names match what ``create_all`` builds from the models'
+    # ``index=True`` declarations, so the upgraded and fresh schemas agree.
+    ("ix_backtests_model", "backtests", "model"),
+    ("ix_trade_outcomes_environment", "trade_outcomes", "environment"),
+    ("ix_trade_outcomes_fingerprint", "trade_outcomes", "fingerprint"),
+    ("ix_trade_outcomes_asset", "trade_outcomes", "asset"),
+    ("ix_trade_outcomes_model", "trade_outcomes", "model"),
+    ("ix_trade_outcomes_signal_id", "trade_outcomes", "signal_id"),
+    ("ix_trade_outcomes_backtest_id", "trade_outcomes", "backtest_id"),
+    ("ix_trade_outcomes_backtest_trade_id", "trade_outcomes", "backtest_trade_id"),
+    ("ix_trade_outcomes_entry_time_utc", "trade_outcomes", "entry_time_utc"),
+    ("ix_trade_outcomes_state", "trade_outcomes", "state"),
+    ("ix_trade_outcomes_account_key", "trade_outcomes", "account_key"),
+)
+
+# Unique indexes the models declare with ``unique=True``. ``CREATE INDEX IF NOT
+# EXISTS`` cannot express uniqueness, so these are asserted separately — an
+# existing database gets the same constraint a fresh ``create_all`` builds.
+_ENSURED_UNIQUE_INDEXES: tuple[tuple[str, str, str], ...] = (
+    # Phase 4 A2: one outcome per execution attempt, enforced by the database
+    # as well as by the capture logic, so a trade can never be counted twice.
+    ("ix_trade_outcomes_trade_id", "trade_outcomes", "trade_id"),
 )
 
 
@@ -155,6 +224,13 @@ def _ensure_schema(engine) -> None:
         with engine.begin() as conn:
             conn.execute(text(
                 f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({column})"))
+
+    for index, table, column in _ENSURED_UNIQUE_INDEXES:
+        if table not in existing_tables:
+            continue
+        with engine.begin() as conn:
+            conn.execute(text(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {table} ({column})"))
 
 
 def init_db(settings: Settings | None = None) -> None:
@@ -815,18 +891,23 @@ class Repository:
         self.session.commit()
         return row
 
-    def execution_attempts_by_reason(self, reasons) -> list[tuple[m.Trade, m.Signal | None]]:
+    def execution_attempts_by_reason(self, reasons, *, asset: str | None = None
+                                     ) -> list[tuple[m.Trade, m.Signal | None]]:
         """All execution attempts carrying any of `reasons`, with their signal.
 
         Read-only Phase 2 support, ordered by trade id so normalization -
         including duplicate detection - is deterministic. The signal side is
         a LEFT JOIN: attempts whose signal row is gone surface with ``None``
-        instead of disappearing, so the caller can account for them.
+        instead of disappearing, so the caller can account for them. ``asset``
+        narrows the scan for the Phase 4 capture sweeps; the normalizers pass
+        nothing and keep their previous scope.
         """
         stmt = (select(m.Trade, m.Signal)
                 .outerjoin(m.Signal, m.Trade.signal_id == m.Signal.id)
                 .where(m.Trade.reason.in_(list(reasons)))
                 .order_by(m.Trade.id))
+        if asset is not None:
+            stmt = stmt.where(m.Trade.asset == asset)
         return list(self.session.execute(stmt).all())
 
     def model_performance(self, model: str) -> dict[str, int | float]:
@@ -886,10 +967,20 @@ class Repository:
                       start_utc: datetime | None, end_utc: datetime | None,
                       params: dict, summary: dict,
                       trades: list[dict],
-                      batch_id: str | None = None) -> m.Backtest:
+                      batch_id: str | None = None,
+                      model: str | None = None) -> m.Backtest:
+        """Persist one backtest run and its simulated trades.
+
+        ``model`` records the run's own declaration and is validated against
+        :data:`backtesting.attribution.BACKTEST_MODELS`; when it is omitted the
+        tag the engine already writes into ``params["model"]`` is used. A run
+        that declares neither is stored NULL — attribution is never inferred,
+        so a legacy-shaped run does not become Model 1 by default.
+        """
+        attributed = attribution_to_store(model, params)
         bt = m.Backtest(
             name=name, asset=asset, symbol=symbol, batch_id=batch_id,
-            start_utc=start_utc, end_utc=end_utc,
+            start_utc=start_utc, end_utc=end_utc, model=attributed,
             params_json=params, summary_json=summary,
         )
         self.session.add(bt)
@@ -958,13 +1049,64 @@ class Repository:
         """Every backtest trade with its parent run, deterministic order.
 
         Read-only Phase 2 support. Model attribution is *not* resolved here:
-        it lives in each run's ``params_json`` and legacy runs may lack it -
-        the intelligence layer labels those unattributed, never guesses.
+        Phase 4 A1 added an explicit ``Backtest.model`` column, but the
+        intelligence read layer still uses each run's ``params_json`` (where it
+        resolves to the same value for runs that declared one) and labels legacy
+        runs unattributed rather than guessing. See
+        :mod:`backtesting.attribution` for the write-time rules.
         """
         stmt = (select(m.Backtest, m.BacktestTrade)
                 .join(m.BacktestTrade, m.BacktestTrade.backtest_id == m.Backtest.id)
                 .order_by(m.Backtest.id, m.BacktestTrade.id))
         return list(self.session.execute(stmt).all())
+
+    # ------------------------------------------------------------------ #
+    # Trade outcomes (Phase 4 A2)
+    # ------------------------------------------------------------------ #
+    def trade_outcome_for_trade(self, trade_id: int) -> m.TradeOutcome | None:
+        """The one outcome recorded for an execution attempt, if any."""
+        return self.session.scalar(
+            select(m.TradeOutcome).where(m.TradeOutcome.trade_id == trade_id))
+
+    def trade_outcomes(self, *, environment: str | None = None,
+                       state: str | None = None, asset: str | None = None
+                       ) -> list[m.TradeOutcome]:
+        """Outcome rows filtered by environment/state/asset, oldest first."""
+        stmt = select(m.TradeOutcome)
+        if environment is not None:
+            stmt = stmt.where(m.TradeOutcome.environment == environment)
+        if state is not None:
+            stmt = stmt.where(m.TradeOutcome.state == state)
+        if asset is not None:
+            stmt = stmt.where(m.TradeOutcome.asset == asset)
+        return list(self.session.scalars(stmt.order_by(m.TradeOutcome.id)))
+
+    def open_trade_outcomes(self, asset: str | None = None) -> list[m.TradeOutcome]:
+        """``OPEN`` outcomes — the trackers a closed M1 bar can advance."""
+        return self.trade_outcomes(state="OPEN", asset=asset)
+
+    def closed_trade_outcomes(self, environment: str | None = None
+                              ) -> list[m.TradeOutcome]:
+        """Finalized outcomes, read by the Phase 2 normalizers."""
+        return self.trade_outcomes(environment=environment, state="CLOSED")
+
+    def save_trade_outcome(self, fields: dict) -> m.TradeOutcome | None:
+        """Stage one outcome row; idempotent on ``trade_id``.
+
+        Returns the existing row unchanged when that attempt already has an
+        outcome (the unique ``trade_id`` index enforces the same rule), or the
+        newly staged row. The caller owns the commit, so a capture failure can
+        roll back without touching any other pending work.
+        """
+        trade_id = fields.get("trade_id")
+        if trade_id is not None:
+            existing = self.trade_outcome_for_trade(int(trade_id))
+            if existing is not None:
+                return existing
+        row = m.TradeOutcome(**fields)
+        self.session.add(row)
+        self.session.flush()
+        return row
 
     # ------------------------------------------------------------------ #
     # System events

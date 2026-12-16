@@ -51,6 +51,16 @@ conversion) - broker records carry the signal's stored entry time and
 
 Every examined candidate ends as exactly one record or one counted exclusion
 with a stable reason string: ``considered == len(records) + excluded_total``.
+
+Phase 4 A2 (preferred outcome source)
+-------------------------------------
+When a trade is linked to a finalized ``trade_outcomes`` row
+(``state == "CLOSED"``) for the same environment, both the paper and the broker
+normalizers build the record's fields from that row instead of re-deriving
+them. The evidence gates in this module still decide *inclusion* — an outcome
+never makes an unverifiable position countable — and trades without a finalized
+outcome keep the legacy derivation unchanged. Because the outcome is keyed by
+the unique trade id, one trade can never appear twice.
 """
 from __future__ import annotations
 
@@ -68,6 +78,9 @@ __all__ = [
     "PAPER_REASONS", "KNOWN_MODELS",
     "ExclusionSummary", "NormalizedTrades",
     "paper_closed_trades", "broker_closed_trades", "backtest_closed_trades",
+    # Phase 4 A2 capture shares the exact evidence the read layer validates:
+    "BrokerFillEvidence", "BrokerPositionEvidence",
+    "broker_position_evidence", "opening_fill_evidence",
 ]
 
 ENV_PAPER = "paper"
@@ -138,6 +151,38 @@ def _validate_model(model: str | None) -> None:
         raise ValueError(f"unknown model {model!r}; expected one of {KNOWN_MODELS}")
 
 
+def _closed_outcomes_by_trade(repo, environment: str) -> dict[int, object]:
+    """Finalized Phase 4 outcomes for one environment, keyed by trade id.
+
+    The preferred record source (Phase 4 A2). Rows without a trade link are
+    not usable by either normalizer and are skipped; the unique ``trade_id``
+    index guarantees at most one row per attempt.
+    """
+    return {row.trade_id: row for row in repo.closed_trade_outcomes(environment)
+            if row.trade_id is not None}
+
+
+def _record_from_outcome(row) -> ClosedTrade | None:
+    """ClosedTrade from a finalized outcome row, or None when unusable.
+
+    A malformed stored record (non-finite R, or unsupported money) returns
+    None so the caller falls back to the legacy derivation rather than raising
+    inside a read path. Nothing is repaired or guessed here.
+    """
+    if row is None or not _finite(row.pnl_r):
+        return None
+    try:
+        return ClosedTrade(
+            pnl_r=float(row.pnl_r), entry_time=row.entry_time_utc,
+            exit_time=row.exit_time_utc, asset=row.asset or "",
+            session_key=row.session_key or "", direction=row.direction or "",
+            model=row.model or "", environment=row.environment or "",
+            money_profit=row.money_profit, money_commission=row.money_commission,
+            money_swap=row.money_swap, money_fee=row.money_fee)
+    except ValueError:
+        return None
+
+
 def _finite(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) \
         and math.isfinite(value)
@@ -159,6 +204,7 @@ def paper_closed_trades(repo, model: str | None = None) -> NormalizedTrades:
     reasons: Counter = Counter()
     considered = 0
     settled: list[tuple[int, str, ClosedTrade]] = []  # (trade id, fingerprint, record)
+    preferred = _closed_outcomes_by_trade(repo, ENV_PAPER)
 
     for trade, signal in repo.execution_attempts_by_reason(PAPER_REASONS):
         if signal is None:
@@ -177,16 +223,22 @@ def paper_closed_trades(repo, model: str | None = None) -> NormalizedTrades:
         if trade.exit_time_utc is None or not _finite(trade.pnl_r):
             reasons["paper_outcome_incomplete"] += 1
             continue
-        settled.append((trade.id, trade.fingerprint or "", ClosedTrade(
-            pnl_r=float(trade.pnl_r),
-            entry_time=signal.entry_time_utc,
-            exit_time=trade.exit_time_utc,
-            asset=trade.asset or signal.asset,
-            session_key=signal.session_primary,
-            direction=trade.direction,
-            model=signal.model,
-            environment=ENV_PAPER,
-        )))
+        # Phase 4 A2: a finalized outcome is the preferred record source. It is
+        # only usable when it carries a real exit time; otherwise the legacy
+        # derivation below (already validated by the gates above) stands.
+        record = _record_from_outcome(preferred.get(trade.id))
+        if record is None or record.exit_time is None:
+            record = ClosedTrade(
+                pnl_r=float(trade.pnl_r),
+                entry_time=signal.entry_time_utc,
+                exit_time=trade.exit_time_utc,
+                asset=trade.asset or signal.asset,
+                session_key=signal.session_primary,
+                direction=trade.direction,
+                model=signal.model,
+                environment=ENV_PAPER,
+            )
+        settled.append((trade.id, trade.fingerprint or "", record))
 
     records: list[ClosedTrade] = []
     seen_fingerprints: set[str] = set()
@@ -217,56 +269,190 @@ def broker_closed_trades(repo) -> NormalizedTrades:
     complete deal evidence (see module docstring for the reconstruction and
     every exclusion gate). Records are ordered by (account scope, position
     id) - the repository's observation order - for determinism.
+
+    Phase 4 A2: when a finalized ``TradeOutcome`` exists for the linked trade
+    it is the preferred source of the record's fields; the evidence gates
+    above still decide inclusion, so accounting is unchanged and a verified
+    outcome can never be duplicated by the legacy path.
     """
+    evidence = broker_position_evidence(repo)
+    preferred = _closed_outcomes_by_trade(repo, ENV_BROKER)
     reasons: Counter = Counter()
+    records: list[ClosedTrade] = []
+    for item in evidence:
+        if item.fills is None:
+            reasons[item.reason] += 1
+            continue
+        preferred_record = _record_from_outcome(preferred.get(item.trade_id))
+        records.append(preferred_record if preferred_record is not None
+                       else item.fills.record)
+    return _finish(ENV_BROKER, records, len(evidence), reasons)
+
+
+# --------------------------------------------------------------------------- #
+# Broker evidence (shared by the read layer and Phase 4 A2 capture)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class BrokerFillEvidence:
+    """One fully evidenced broker position result, with its fill facts.
+
+    ``record`` is the Phase 2 normalized result; the remaining fields are the
+    evidence capture needs to store an outcome (volume-weighted prices, the
+    deals behind them, and the planned risk distance). All are derived by the
+    same validator, so the two consumers can never disagree.
+    """
+
+    record: ClosedTrade
+    entry_vwap: float
+    exit_vwap: float
+    entry_fills: tuple[dict, ...]
+    exit_fills: tuple[dict, ...]
+    risk: float
+
+
+@dataclass(frozen=True)
+class BrokerPositionEvidence:
+    """One position observation's disposition.
+
+    ``fills`` is set only for a fully evidenced closure. Every other row keeps
+    the gate/reconstruction reason, so a reader can account for it exactly as
+    before; Phase 4 capture additionally gets the observation details and the
+    unique linked trade (when there is one) to decide whether an open position
+    is confirmed.
+    """
+
+    account_key: str
+    position_identifier: str
+    state: str
+    trade_id: int | None
+    references: tuple[str, ...]
+    details: dict
+    fills: BrokerFillEvidence | None
+    reason: str
+
+
+def broker_position_evidence(repo) -> list[BrokerPositionEvidence]:
+    """Every position observation, in deterministic order, with its verdict.
+
+    Pass 1 applies the evidence gates in the exact order they have always been
+    applied (state, issues, link count), so the reason counts a caller derives
+    are unchanged. Pass 2 reconstructs each clean closure from its deals; a
+    trade claimed by more than one proven position is ambiguous evidence and
+    every claimant is refused rather than guessed between.
+    """
     positions = repo.all_broker_observations(kind="position")
     submissions = {(row.account_key, row.record_key): (row.details or {})
                    for row in repo.all_broker_observations(kind="submission")}
 
     # Pass 1: evidence gates that need no joins.
-    candidates = []  # (position row, trade_id, [references])
+    rows: list[tuple[object, int | None, tuple[str, ...], str, bool]] = []
+    candidates = []  # (row, trade_id, references)
     for row in positions:
         details = row.details or {}
-        if details.get("state") != "CLOSED":
-            reasons["position_not_closed"] += 1
-            continue
-        if details.get("issues"):
-            reasons["position_has_issues"] += 1
-            continue
         links = details.get("links") or {}
         linked = {tid for tid in links.values() if tid is not None}
+        trade_id = int(next(iter(linked))) if len(linked) == 1 else None
+        refs = tuple(ref for ref, tid in links.items()
+                     if trade_id is not None and tid == trade_id)
+        if details.get("state") != "CLOSED":
+            rows.append((row, trade_id, refs, "position_not_closed", False))
+            continue
+        if details.get("issues"):
+            rows.append((row, trade_id, refs, "position_has_issues", False))
+            continue
         if not linked:
-            reasons["position_not_linked"] += 1
+            rows.append((row, trade_id, refs, "position_not_linked", False))
             continue
         if len(linked) > 1:
-            reasons["position_multiple_links"] += 1
+            rows.append((row, trade_id, refs, "position_multiple_links", False))
             continue
-        trade_id = next(iter(linked))
-        refs = [ref for ref, tid in links.items() if tid == trade_id]
-        candidates.append((row, int(trade_id), refs))
+        rows.append((row, trade_id, refs, "", True))
+        candidates.append((row, trade_id, refs))
 
     trades = repo.trades_by_ids([tid for _, tid, _ in candidates])
     signals = repo.signals_by_ids(
         [t.signal_id for t in trades.values() if t.signal_id is not None])
 
     # Pass 2: per-candidate reconstruction from actual deal evidence.
-    produced: list[tuple[int, ClosedTrade]] = []  # (trade_id, record)
+    verdicts: dict[int, tuple[BrokerFillEvidence | None, str]] = {}
     for row, trade_id, refs in candidates:
-        record, reason = _reconstruct_broker(row, refs, submissions,
-                                             trades.get(trade_id), signals)
-        if record is None:
-            reasons[reason] += 1
-        else:
-            produced.append((trade_id, record))
+        verdicts[id(row)] = _reconstruct_broker(row, refs, submissions,
+                                                trades.get(trade_id), signals)
 
     # One trade claimed by two proven positions is ambiguous evidence:
     # exclude every claimant rather than guess which position was real.
-    by_trade: Counter = Counter(tid for tid, _ in produced)
-    records = [rec for tid, rec in produced if by_trade[tid] == 1]
-    reasons["duplicate_broker_record"] += sum(
-        1 for tid, _ in produced if by_trade[tid] > 1)
+    claims: Counter = Counter(
+        trade_id for row, trade_id, _refs in candidates
+        if verdicts[id(row)][0] is not None)
+    for row, trade_id, _refs in candidates:
+        fills, reason = verdicts[id(row)]
+        if fills is not None and claims[trade_id] > 1:
+            verdicts[id(row)] = (None, "duplicate_broker_record")
 
-    return _finish(ENV_BROKER, records, len(positions), reasons)
+    out: list[BrokerPositionEvidence] = []
+    for row, trade_id, refs, gate, clean in rows:
+        fills, reason = verdicts[id(row)] if clean else (None, gate)
+        details = row.details or {}
+        out.append(BrokerPositionEvidence(
+            account_key=row.account_key,
+            position_identifier=row.record_key,
+            state=details.get("state") or "",
+            trade_id=trade_id,
+            references=refs,
+            details=details,
+            fills=fills,
+            reason=reason))
+    return out
+
+
+def opening_fill_evidence(details: dict, trade, position_identifier: str
+                          ) -> tuple[float, tuple[dict, ...]] | None:
+    """Volume-weighted opening price for a still-open broker position.
+
+    Used by Phase 4 A2 to confirm an OPEN position before an outcome is
+    created. Returns ``None`` for any evidence that cannot prove the entry
+    exactly: no persisted deals (the older evidence generation), a netting
+    entry, a symbol/direction mismatch, an unusable volume or price, or an
+    open volume that does not reconcile with the reported position volume.
+    Never estimates a fill.
+    """
+    deals = details.get("deals")
+    if not isinstance(deals, list) or not deals:
+        return None
+    ident = str(position_identifier)
+    in_deals: list[dict] = []
+    in_volume = Decimal(0)
+    out_volume = Decimal(0)
+    for deal in deals:
+        if not isinstance(deal, dict) or str(deal.get("position")) != ident:
+            return None
+        entry = deal.get("entry")
+        if entry in _NETTING_ENTRIES:
+            return None
+        volume = _decimal(deal.get("volume"))
+        if volume is None or volume <= 0:
+            return None
+        if entry == _ENTRY_IN:
+            price = _decimal(deal.get("price"))
+            if price is None or price <= 0 or deal.get("direction") != trade.direction:
+                return None
+            in_deals.append(deal)
+            in_volume += volume
+        elif entry == _ENTRY_OUT:
+            if deal.get("direction") == trade.direction:
+                return None
+            out_volume += volume
+        else:
+            return None
+    if not in_deals:
+        return None
+    last_open = details.get("last_open") or {}
+    open_volume = _decimal(last_open.get("volume")) if last_open else None
+    if open_volume is not None and in_volume - out_volume != open_volume:
+        return None
+    weighted = sum((_decimal(deal["price"]) * _decimal(deal["volume"])
+                    for deal in in_deals), Decimal(0))
+    return float(weighted / in_volume), tuple(in_deals)
 
 
 def _money_sums(deals):
@@ -298,6 +484,9 @@ def _finish_broker(trade, signal, details, in_deals, out_deals, risk):
     volume means an unpersisted partial close existed
     (``partial_close_evidence_incomplete``); any other imbalance is
     inconsistent evidence. Money fields attach only when complete.
+
+    Returns ``(BrokerFillEvidence, None)`` or ``(None, reason)``; the evidence
+    carries the volume-weighted prices and the deals behind them for capture.
     """
     deals = in_deals + out_deals
     symbols = {deal.get("symbol") for deal in deals}
@@ -338,7 +527,7 @@ def _finish_broker(trade, signal, details, in_deals, out_deals, risk):
     exit_vwap = float(out_weighted / out_volume)
     sign = 1.0 if trade.direction == "buy" else -1.0
     money_profit, money_commission, money_swap, money_fee = _money_sums(deals)
-    return ClosedTrade(
+    record = ClosedTrade(
         pnl_r=sign * (exit_vwap - entry_vwap) / risk,
         entry_time=signal.entry_time_utc,
         exit_time=None,  # broker clock retained unconverted by Phase 1; never invented
@@ -351,7 +540,11 @@ def _finish_broker(trade, signal, details, in_deals, out_deals, risk):
         money_commission=money_commission,
         money_swap=money_swap,
         money_fee=money_fee,
-    ), None
+    )
+    return BrokerFillEvidence(
+        record=record, entry_vwap=entry_vwap, exit_vwap=exit_vwap,
+        entry_fills=tuple(in_deals), exit_fills=tuple(out_deals),
+        risk=risk), None
 
 
 def _reconstruct_from_persisted(trade, signal, details, ident, deals, risk):

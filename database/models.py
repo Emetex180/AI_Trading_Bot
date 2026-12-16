@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (JSON, Boolean, DateTime, Float, ForeignKey, Integer,
-                        String, Text, UniqueConstraint)
+                        String, Text, UniqueConstraint, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from trading import time_utils as tu
@@ -173,6 +173,13 @@ class Backtest(Base):
     # runs. NULL on rows written before batching existed (and on any single-asset
     # run from an older build); those are surfaced as one-row batches.
     batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # The model this run declared it replayed (Phase 4 A1). NULL means the run
+    # never declared one: every row written before this column existed, and any
+    # caller that supplies no model. Deliberately no default — a server default
+    # would attribute every legacy row to Model 1, which would be a guess. The
+    # Phase 2 read layer continues to fall back to ``params_json`` for NULL
+    # (decision D7); the column is the explicit statement, not a replacement.
+    model: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
     start_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     end_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     params_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
@@ -203,8 +210,228 @@ class BacktestTrade(Base):
     rr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     bars_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Phase 4 A1: excursion and path metadata. Populated by Phase 4 A2's
+    # ``backtesting.engine.simulate`` over the same closed bars the simulation
+    # consumed; columns are nullable because a row written before A2 (or by a
+    # caller that did not measure) means "not measured", not "price never
+    # moved". Zero would be a different claim, which is why these are nullable
+    # rather than defaulted.
+    mfe_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mae_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mfe_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mae_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    bars_to_mfe: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bars_to_mae: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The serialised per-bar excursion path, as JSON text. Text rather than the
+    # JSON type for the same reason as ``Signal.model_meta``: identical storage
+    # on SQLite and PostgreSQL, and the additive ALTER needs no dialect-specific
+    # type. NULL until a capture path records a path.
+    path_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     backtest: Mapped["Backtest"] = relationship(back_populates="trades")
+
+
+#: Where an outcome was observed. Same vocabulary as the Phase 2 read layer
+#: (``trading.intelligence.ENV_*``), so a future capture path and the rollups
+#: agree without a translation table. ``broker`` covers live execution; the
+#: broker account type (demo vs real) is not recorded anywhere and so is never
+#: part of this value.
+OUTCOME_ENV_BACKTEST = "backtest"
+OUTCOME_ENV_PAPER = "paper"
+OUTCOME_ENV_BROKER = "broker"
+OUTCOME_ENVIRONMENTS = (OUTCOME_ENV_BACKTEST, OUTCOME_ENV_PAPER, OUTCOME_ENV_BROKER)
+
+
+class TradeOutcome(Base):
+    """One recorded trade outcome with the setup's strategy provenance.
+
+    Phase 4 A1 introduced the structure; Phase 4 A2 adds the capture columns
+    and the lifecycle it records, and A3 adds verified broker fill boundaries:
+
+    * ``OPEN`` — confirmed open (a paper position, or a broker position the
+      reconciler currently reports and links to exactly one trade). Entry
+      evidence is complete; the result is not yet known.
+    * ``CLOSED`` — finalized from fully evidenced closure (paper settlement on
+      a closed M1 candle, or a verified broker position closure).
+
+    Broker outcomes keep four distinct times: the signal's ``entry_time_utc``,
+    the order's ``order_time_utc``, and the UTC instants derived from the raw
+    opening/closing deal clocks (``entry_fill_time_utc``/``exit_fill_time_utc``)
+    under a *verified* server offset. The offset and its source are stored so
+    the conversion is auditable; without one, the fill instants stay NULL and
+    the path is explicitly ``INCOMPLETE``. ``path_status``/``path_reason``
+    record whether the MFE/MAE window covered every expected M1 bar between
+    those boundaries; ``path_json`` retains the broker's per-bar history so
+    finalization can drop bars that closed after the actual exit.
+
+    Every provenance column mirrors a field the producing signal already
+    stores, so an outcome preserves the liquidity-purge, CISD, FVG and
+    fingerprint lineage rather than reconstructing it from prices afterwards. A
+    value that was never recorded stays NULL (or the empty string) — nothing
+    here substitutes a default.
+
+    Distinct from :class:`backtesting.model2_stage4.metrics.TradeOutcome`, which
+    is an in-memory research result, not a persisted row.
+
+    The links are all optional: a paper or broker outcome points at its
+    ``trades`` row (unique — one trade yields at most one outcome), while an
+    outcome that never had a signal row may only carry ``fingerprint``. NULL
+    means "not linked", never "linked to row 0".
+    """
+
+    __tablename__ = "trade_outcomes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    #: ``OPEN`` or ``CLOSED`` (see the class docstring). ``text()`` defaults
+    #: render as bare SQL literals so a fresh ``create_all`` table and one the
+    #: additive ALTER upgraded carry the same DDL text.
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="",
+                                       server_default=text("''"), index=True)
+    # --- identity ---------------------------------------------------------- #
+    # The original signal fingerprint (``Signal.fingerprint()``), which is the
+    # setup identity for models that stamp one and the entry-minute key for
+    # signals built without setup lineage.
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    setup_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    signal_id: Mapped[int | None] = mapped_column(
+        ForeignKey("signals.id"), nullable=True, index=True)
+    #: The execution attempt this outcome belongs to. Unique when set: one
+    #: trade can never be counted twice, and the constraint is enforced by the
+    #: database as well as by the capture logic.
+    trade_id: Mapped[int | None] = mapped_column(
+        ForeignKey("trades.id"), nullable=True, unique=True, index=True)
+    backtest_id: Mapped[int | None] = mapped_column(
+        ForeignKey("backtests.id"), nullable=True, index=True)
+    backtest_trade_id: Mapped[int | None] = mapped_column(
+        ForeignKey("backtest_trades.id"), nullable=True, index=True)
+    # --- attribution (exactly as the signal stored it) --------------------- #
+    asset: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    #: Empty means the producing model was never recorded — never a default.
+    model: Mapped[str] = mapped_column(String(16), nullable=False, default="",
+                                       index=True)
+    #: The producing model's own version string (e.g. Model 2's implementation
+    #: spec version, ``MODEL2_SIMPLE_VERSION``), when one was recorded.
+    strategy_version: Mapped[str] = mapped_column(String(32), nullable=False,
+                                                  default="")
+    session_key: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    session_keys: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # --- broker scope (NULL for paper outcomes) ---------------------------- #
+    #: Reconciliation account scope and the broker position identifier. They
+    #: are evidence keys, not attribution: an outcome is always found by its
+    #: trade id, never by re-guessing the position.
+    account_key: Mapped[str | None] = mapped_column(String(64), nullable=True,
+                                                    index=True)
+    position_identity: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # --- liquidity purge reference ----------------------------------------- #
+    liquidity_type: Mapped[str] = mapped_column(String(32), nullable=False,
+                                                default="")
+    liquidity_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    purge_grade: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    purge_candle_time_ny: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    purge_candle_open: Mapped[float | None] = mapped_column(Float, nullable=True)
+    purge_candle_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    purge_candle_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # --- M5 CISD confirmation reference ------------------------------------ #
+    cisd_tf: Mapped[str] = mapped_column(String(8), nullable=False, default="")
+    cisd_confirm_time_ny: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # --- M1 FVG entry reference -------------------------------------------- #
+    fvg_direction: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    fvg_lower: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fvg_upper: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fvg_formation_time_ny: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: The signal's raw ``model_meta`` payload, preserved verbatim so fields
+    #: without a column of their own (Model 2's purged session/date and spec
+    #: hash, for instance) survive with the outcome.
+    model_meta: Mapped[str] = mapped_column(Text, nullable=False, default="{}",
+                                            server_default="{}")
+    # --- timestamps, kept distinguishable ---------------------------------- #
+    #: The signal's own entry time — never a fill time, never overwritten.
+    entry_time_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                     index=True)
+    #: When the order attempt was requested (``Trade.requested_at_utc``).
+    order_time_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: Broker fill clocks, retained at the broker's millisecond precision and
+    #: never converted (Phase 1 keeps broker time unconverted). NULL when no
+    #: broker evidence exists.
+    entry_fill_msc: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    exit_fill_msc: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Phase 4 A3: the broker clock basis used to derive the UTC fill times,
+    #: recorded with the outcome so the conversion stays auditable. NULL when
+    #: no verified offset existed at capture time. ``broker_offset_source`` is
+    #: ``configured`` (operator pin) or ``measured`` (live terminal discovery);
+    #: the unverified fallback never anchors a measurement.
+    broker_offset_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    broker_offset_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: UTC instants derived from the deal millisecond clocks above. These —
+    #: never the signal time — bound the broker MFE/MAE path.
+    entry_fill_time_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    exit_fill_time_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # --- trade geometry and result ----------------------------------------- #
+    #: The executed/assumed entry: the volume-weighted opening fill for broker
+    #: outcomes (partial fills included), the planned entry for paper.
+    entry: Mapped[float] = mapped_column(Float, nullable=False)
+    sl: Mapped[float] = mapped_column(Float, nullable=False)
+    tp: Mapped[float] = mapped_column(Float, nullable=False)
+    rr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0,
+                                      server_default="0")
+    #: ``|entry - sl|`` as recorded at capture time, so the outcome's own
+    #: R values stay checkable without the trade row.
+    risk_points: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_time_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: WIN / LOSS / OPEN / any later terminal state. Empty until settled.
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    #: R multiples only — the backtest ``pnl`` column stores R, and no money
+    #: P&L is recorded in this table. Broker money is carried verbatim below.
+    pnl_r: Mapped[float] = mapped_column(Float, nullable=False, default=0.0,
+                                         server_default="0")
+    bars_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                           server_default="0")
+    #: Broker-reported money over the position's verified deals, set together
+    #: only when every deal reported all four fields (Phase 2 rule).
+    money_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    money_commission: Mapped[float | None] = mapped_column(Float, nullable=True)
+    money_swap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    money_fee: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # --- MFE/MAE path (passive, closed M1 bars only) ------------------------ #
+    mfe_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mae_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mfe_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mae_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Minutes from the signal entry (paper) or the entry fill's minute
+    #: (broker; the first eligible bar is 0) to the bar that first set the
+    #: extreme.
+    bars_to_mfe: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bars_to_mae: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: ``OPEN`` (still tracking) / ``COMPLETE`` (every eligible closed bar from
+    #: the confirmed entry-fill boundary through the known exit-fill boundary
+    #: was seen) / ``INCOMPLETE`` (a gap, a late start, or no verified
+    #: boundary). A broker path is only ever COMPLETE when both fill instants
+    #: were converted from persisted deal evidence with a verified offset.
+    path_status: Mapped[str] = mapped_column(String(16), nullable=False,
+                                             default="", server_default=text("''"))
+    #: Why the path has its status — e.g. ``missing_bars``,
+    #: ``unverified_broker_offset``, ``missing_exit_fill``, ``complete``.
+    #: Empty while an OPEN path is tracking without a known problem.
+    path_reason: Mapped[str] = mapped_column(String(48), nullable=False,
+                                             default="", server_default=text("''"))
+    #: Tracker checkpoints: the first and last closed bars applied, how many
+    #: bars have been applied, and how many minute bars were missing.
+    path_first_bar_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    path_last_bar_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    path_bars: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                           server_default=text("0"))
+    path_gap_bars: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                               server_default=text("0"))
+    #: Broker-only per-bar history, ``[[utc_iso, high, low], ...]``. Retained
+    #: so finalization can replay the path under the verified exit boundary and
+    #: drop bars that closed after the actual closing deal. NULL for paper.
+    path_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    finalized_at_utc: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                 default=_utcnow)
 
 
 class SystemEvent(Base):

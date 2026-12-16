@@ -47,6 +47,7 @@ from trading import model2_sessions as m2_sessions
 from trading import sessions as sess
 from trading import time_utils as tu
 from trading.instrument import prepare_asset
+from trading.outcomes import OutcomeCapture
 from trading.risk_limits import (RiskUnavailable, account_key, configured_limits,
                                  observe_peak, validate_limits)
 
@@ -1282,6 +1283,10 @@ class JobManager:
                     from trading.reconciliation import BrokerReconciler, POLL_SECONDS
 
                     reconciler = BrokerReconciler(client, repo)
+                # Phase 4 A2: passive outcome capture. No-op unless the operator
+                # enabled it; every call is exception-isolated on its own session
+                # so capture can never disturb the live loop.
+                capture = OutcomeCapture(repo, self.settings)
                 reconciliation_due, reconciliation_error = 0.0, ""
                 volatility_due, volatility_error = 0.0, ""
                 while not self._stop_event.is_set():
@@ -1296,6 +1301,10 @@ class JobManager:
                             self._emit(f"[reconciliation] {issue}")
                         reconciliation_error = issue
                         reconciliation_due = monotonic() + POLL_SECONDS
+                        # Derive/refresh outcome rows from the evidence just
+                        # published. Runs even when this pass reported an issue:
+                        # the observations themselves decide what is provable.
+                        capture.sync_broker()
                     if (getattr(self.settings, "intelligence_enabled", False)
                             and monotonic() >= volatility_due):
                         # Phase 3 Task 4: advisory volatility snapshots from the
@@ -1410,6 +1419,14 @@ class JobManager:
                                       "from the stream")
                         candles = market.poll_closed_candles(sc.symbol,
                                                              lookback=lookback)
+                        # Phase 4 A2 (passive): recover missing paper outcomes,
+                        # then advance every OPEN outcome for this asset over
+                        # the bars *before* the scanners settle anything, so a
+                        # trade that closes on this bar still has that bar in
+                        # its excursion path. Both calls are no-ops when
+                        # capture is disabled and can never raise into here.
+                        capture.sync_paper(asset=name)
+                        capture.observe(name, candles)
                         handled = sc.feed_new(candles)
                         # Model 2 and Model 3 are fed the *same* poll, not their
                         # own: one market read per asset per poll, and every engine

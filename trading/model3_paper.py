@@ -15,6 +15,7 @@ from trading import time_utils as tu
 from trading.asset_manager import Asset
 from trading.executor import Executor
 from trading.model3 import Model3Strategy
+from trading.outcomes import OutcomeCapture
 
 
 class Model3PaperExecutor(Executor):
@@ -55,17 +56,23 @@ class Model3PaperScanner(AssetScanner):
         # settle anything that reached SL/TP while this process was offline.
         self._paper_positions = self.repo.open_paper_trades(
             model=self.MODEL, asset=self.asset.name)
+        # Phase 4 A2: passive outcome capture (no-op unless enabled).
+        self._outcomes = OutcomeCapture(self.repo, cfg)
 
     def warm(self, candles) -> None:
         """Rebuild strategy state and settle persisted paper positions."""
+        self._outcomes.sync_paper(asset=self.asset.name, model=self.MODEL)
         for candle in sorted(candles, key=lambda c: c.t_utc):
+            self._outcomes.observe_one(self.asset.name, candle)
             self._settle_paper_positions(candle)
             self.engine.feed(candle)  # historical signals remain discarded
 
     def step(self, candles) -> int:
         """Settle prior positions, then process each newly closed M1 candle."""
+        self._outcomes.sync_paper(asset=self.asset.name, model=self.MODEL)
         handled = 0
         for candle in sorted(candles, key=lambda c: c.t_utc):
+            self._outcomes.observe_one(self.asset.name, candle)
             self._settle_paper_positions(candle)
             for signal in self.engine.feed(candle):
                 if self._on_signal(signal):
@@ -79,6 +86,8 @@ class Model3PaperScanner(AssetScanner):
             # attempt by this point. Refresh only on a new entry, not every M1.
             self._paper_positions = self.repo.open_paper_trades(
                 model=self.MODEL, asset=self.asset.name)
+            # Create the outcome immediately so its path starts at entry.
+            self._outcomes.sync_paper(asset=self.asset.name, model=self.MODEL)
         return handled
 
     def _settle_paper_positions(self, candle) -> None:
@@ -114,6 +123,7 @@ class Model3PaperScanner(AssetScanner):
                 exit_time_utc=candle.t_utc, pnl_r=pnl_r,
                 bars_held=bars_held)
             if closed is not None:
+                self._outcomes.finalize_paper(closed)
                 self._strategy_log(
                     f"[{self.asset.name}] Model 3 paper trade {outcome} "
                     f"at {exit_price:g} after {bars_held} M1 bar(s)")

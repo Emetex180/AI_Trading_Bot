@@ -30,6 +30,7 @@ their exits happened to land in.
 """
 from __future__ import annotations
 
+import json
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -39,6 +40,7 @@ from trading import sessions as sess
 from trading import time_utils as tu
 from trading.asset_manager import Asset
 from trading.bars import Candle
+from trading.outcomes import excursion_r, measure_excursions
 from trading.strategy import ICTStrategy
 
 DEFAULT_MAX_HOLD_M1 = 60 * 12  # allow multi-hour holds by default
@@ -215,6 +217,18 @@ class BacktestTrade:
     rr: float
     bars_held: int
     reason: str
+    # Phase 4 A2: excursion evidence, measured over the same closed bars the
+    # simulator consumed. The R values are non-negative magnitudes (see
+    # ``trading.outcomes``); ``path_json`` is the per-bar
+    # ``[minutes_from_entry, favourable_distance, adverse_distance]`` path, in
+    # price units so it stays meaningful when risk is unavailable.
+    mfe_price: float | None = None
+    mae_price: float | None = None
+    mfe_r: float | None = None
+    mae_r: float | None = None
+    bars_to_mfe: int | None = None
+    bars_to_mae: int | None = None
+    path_json: str | None = None
 
     def as_db_dict(self) -> dict:
         return {
@@ -231,6 +245,13 @@ class BacktestTrade:
             "rr": self.rr,
             "bars_held": self.bars_held,
             "reason": self.reason,
+            "mfe_price": self.mfe_price,
+            "mae_price": self.mae_price,
+            "mfe_r": self.mfe_r,
+            "mae_r": self.mae_r,
+            "bars_to_mfe": self.bars_to_mfe,
+            "bars_to_mae": self.bars_to_mae,
+            "path_json": self.path_json,
         }
 
 
@@ -409,6 +430,15 @@ def simulate(signal, following: list[Candle], max_hold_m1: int) -> BacktestTrade
         pnl_r = -1.0
     else:
         pnl_r = 0.0  # OPEN trades add no closed PnL
+    # Phase 4 A2: excursions over exactly the bars the simulation consumed
+    # (the same closed M1 candles, in the same order, exit bar included). A
+    # run persisted through ``Repository.save_backtest`` is an attributed new
+    # run, so these columns are stored with it; older rows keep NULL.
+    exposure = measure_excursions(direction, signal.entry, entry_time,
+                                  following[:held])
+    risk = abs(float(signal.entry) - float(signal.sl))
+    mfe_r, mae_r = excursion_r(direction, float(signal.entry),
+                               exposure.mfe_price, exposure.mae_price, risk)
     return BacktestTrade(
         asset=signal.asset,
         direction=direction,
@@ -423,6 +453,14 @@ def simulate(signal, following: list[Candle], max_hold_m1: int) -> BacktestTrade
         rr=rr,
         bars_held=held,
         reason=reason,
+        mfe_price=exposure.mfe_price,
+        mae_price=exposure.mae_price,
+        mfe_r=mfe_r,
+        mae_r=mae_r,
+        bars_to_mfe=exposure.bars_to_mfe,
+        bars_to_mae=exposure.bars_to_mae,
+        path_json=json.dumps(exposure.path, separators=(",", ":"))
+        if exposure.path else None,
     )
 
 
