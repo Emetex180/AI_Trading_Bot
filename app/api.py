@@ -1012,6 +1012,11 @@ def register_api(app) -> None:
     from .intelligence_api import register_intelligence_api
     register_intelligence_api(app)
 
+    # Phase 4 Task 3 deterministic market-intelligence (regime) read-only API:
+    # admin-only, read-only, independent of the Phase 3 intelligence routes.
+    from market_intelligence.regime_api import register_regime_api
+    register_regime_api(app)
+
 
 def ai_status(cfg: Settings) -> dict:
     """Read-only description of the analysis layer for the dashboard.
