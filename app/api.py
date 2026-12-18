@@ -1017,6 +1017,11 @@ def register_api(app) -> None:
     from market_intelligence.regime_api import register_regime_api
     register_regime_api(app)
 
+    # Phase 4 Task 4 execution intelligence read-only diagnostics API:
+    # admin-only, read-only, independent of the execution pipeline.
+    from .execution_intelligence_api import register_execution_intelligence_api
+    register_execution_intelligence_api(app)
+
 
 def ai_status(cfg: Settings) -> dict:
     """Read-only description of the analysis layer for the dashboard.
