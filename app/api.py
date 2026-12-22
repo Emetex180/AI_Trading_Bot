@@ -1022,6 +1022,11 @@ def register_api(app) -> None:
     from .execution_intelligence_api import register_execution_intelligence_api
     register_execution_intelligence_api(app)
 
+    # Phase 4 Task 5 read-only research agent API: admin-only, read-only,
+    # deterministic local analysis over the Task 1-4 evidence.
+    from .research_api import register_research_api
+    register_research_api(app)
+
 
 def ai_status(cfg: Settings) -> dict:
     """Read-only description of the analysis layer for the dashboard.
