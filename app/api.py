@@ -1027,6 +1027,11 @@ def register_api(app) -> None:
     from .research_api import register_research_api
     register_research_api(app)
 
+    # Phase 4 Task 6 read-only Strategy Evaluation Lab API: admin-only,
+    # read-only, deterministic evaluation over the Task 1-5 evidence.
+    from .strategy_evaluation_api import register_strategy_evaluation_api
+    register_strategy_evaluation_api(app)
+
 
 def ai_status(cfg: Settings) -> dict:
     """Read-only description of the analysis layer for the dashboard.
