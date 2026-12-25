@@ -1032,6 +1032,11 @@ def register_api(app) -> None:
     from .strategy_evaluation_api import register_strategy_evaluation_api
     register_strategy_evaluation_api(app)
 
+    # Phase 4 Task 7 read-only Evidence-Based Recommendations API: admin-only,
+    # read-only, deterministic recommendations over the Task 1-6 evidence.
+    from .recommendations_api import register_recommendations_api
+    register_recommendations_api(app)
+
 
 def ai_status(cfg: Settings) -> dict:
     """Read-only description of the analysis layer for the dashboard.
